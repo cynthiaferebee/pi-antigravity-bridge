@@ -557,7 +557,16 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			// Stale runtime after shutdown won the race; the notice is lost, stay quiet.
 		}
 	};
+	const stopAllBackgroundWatchers = (): void => {
+		for (const handle of backgroundWatchers.values()) handle.stop();
+		backgroundWatchers.clear();
+	};
 	const armConversationWatcher = (conversationId: string, turnStartMs: number, opts?: { armedAt?: number; recordArmed?: boolean }): void => {
+		if (!loadConfig().backgroundWatch) {
+			backgroundWatchers.get(conversationId)?.stop();
+			backgroundWatchers.delete(conversationId);
+			return;
+		}
 		const conversationDir = agyConversationDir(engine, conversationId);
 		backgroundWatchers.get(conversationId)?.stop();
 		const armedAt = opts?.armedAt ?? Date.now();
@@ -586,6 +595,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// and /reload while the agy-side task keeps running. Armed records without
 	// a settled twin re-arm; the settled record prevents any double wake.
 	pi.on("session_start", (event, ctx) => {
+		if (!loadConfig().backgroundWatch) {
+			stopAllBackgroundWatchers();
+			return;
+		}
 		try {
 			const records: Array<{ customType: string; data: unknown }> = [];
 			for (const e of ctx.sessionManager.getEntries()) {
@@ -605,8 +618,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	});
 	pi.on("session_shutdown", () => {
 		backgroundWatchDisposed = true;
-		for (const handle of backgroundWatchers.values()) handle.stop();
-		backgroundWatchers.clear();
+		stopAllBackgroundWatchers();
 	});
 	// Model-switch handoff toast: entering an unbound antigravity model
 	// mid-session opens a fresh agy conversation on the next turn; the
@@ -682,6 +694,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		fileLog,
 		roster,
 		checkAgySetup,
+		stopBackgroundWatchers: stopAllBackgroundWatchers,
 	});
 
 	// AskAntigravity tool: one-shot delegation to agy (ported from
@@ -1217,6 +1230,7 @@ interface AgyCommandCtx {
 	/** Live subagent roster (folded in the provider); /agy subagents. */
 	roster: SubagentRoster;
 	checkAgySetup: (ctx: { ui: ExtensionUIContext; mode: string }, engine: Engine, explicit?: boolean) => Promise<void>;
+	stopBackgroundWatchers: () => void;
 }
 
 interface PendingConfig {
@@ -1231,6 +1245,7 @@ interface PendingConfig {
 	bridgeTools?: BridgeTools;
 	digest?: boolean;
 	systemPrompt?: boolean;
+	backgroundWatch?: boolean;
 	acp?: Partial<AcpConfig>;
 }
 
@@ -1256,6 +1271,7 @@ function settingsRows(ctx: AgyCommandCtx): string[] {
 		row("bridge tools:", config.bridgeTools),
 		row("digest:", config.digest ? "on" : "off"),
 		row("system prompt:", config.systemPrompt ? "on" : "off"),
+		row("background watch:", config.backgroundWatch ? "on" : "off"),
 	];
 }
 
@@ -1270,7 +1286,7 @@ function statusText(ctx: AgyCommandCtx): string {
 		`  sessions:      ${ctx.store.size} bound`,
 		`  config:        ${configPath()}`,
 		"",
-		"Subcommands: /agy auth, /agy auth-manual, /agy engine stream-json|acp, /agy mode plan|accept-edits, /agy readonly on|off, /agy permissions on|off, /agy ask on|off, /agy model <alias>, /agy thinking low|medium|high, /agy agent <name|off>, /agy subagents, /agy quota, /agy artifacts [open <n|name>], /agy tasks [tail <id>], /agy bridge all|mcp|none, /agy tools [hide|show <name>|reset], /agy web on|off, /agy digest on|off, /agy system-prompt on|off, /agy timeout <1-1440|off>, /agy patch-cleanup, /agy clear, /agy doctor",
+		"Subcommands: /agy auth, /agy auth-manual, /agy engine stream-json|acp, /agy mode plan|accept-edits, /agy readonly on|off, /agy permissions on|off, /agy ask on|off, /agy model <alias>, /agy thinking low|medium|high, /agy agent <name|off>, /agy subagents, /agy quota, /agy artifacts [open <n|name>], /agy tasks [tail <id>], /agy bridge all|mcp|none, /agy tools [hide|show <name>|reset], /agy web on|off, /agy digest on|off, /agy system-prompt on|off, /agy background-watch on|off, /agy timeout <1-1440|off>, /agy patch-cleanup, /agy clear, /agy doctor",
 	].join("\n");
 }
 
@@ -1278,7 +1294,7 @@ function statusText(ctx: AgyCommandCtx): string {
 function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 	pi.registerCommand("agy", {
 		description:
-			"Antigravity provider: doctor (health + settings), settings picker, clear sessions. Usage: /agy [doctor|auth|auth-manual|engine stream-json|acp|mode plan|accept-edits|readonly on|off|permissions on|off|ask on|off|model <alias>|thinking low|medium|high|agent <name|off>|subagents|quota|artifacts [open <n|name>]|tasks [tail <id>]|bridge all|mcp|none|tools [hide|show <name>|reset]|web on|off|digest on|off|system-prompt on|off|timeout <1-1440|off>|patch-cleanup|clear]",
+			"Antigravity provider: doctor (health + settings), settings picker, clear sessions. Usage: /agy [doctor|auth|auth-manual|engine stream-json|acp|mode plan|accept-edits|readonly on|off|permissions on|off|ask on|off|model <alias>|thinking low|medium|high|agent <name|off>|subagents|quota|artifacts [open <n|name>]|tasks [tail <id>]|bridge all|mcp|none|tools [hide|show <name>|reset]|web on|off|digest on|off|system-prompt on|off|background-watch on|off|timeout <1-1440|off>|patch-cleanup|clear]",
 		handler: async (args, cmdCtx: ExtensionCommandContext) => {
 			const ui = cmdCtx.ui;
 			if (ui) activeUi = ui;
@@ -1402,6 +1418,7 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 					`  sessions:      ${ctx.store.size} bound`,
 					`  models:        ${ctx.entries.length} ${ctx.usingFallback ? "FALLBACK (agy models failed)" : "discovered"}`,
 					`  agy cli:       ${describeAgyVersionCheck(cliCheck)} (min ${cliFloor})`,
+					`  bg watcher:    ${config.backgroundWatch ? "on" : "off"}`,
 					`  config:        ${configPath()}`,
 					`  logs:          ${logsDir()} (attach recent days' files when reporting issues; set AGY_DEBUG=1 to capture details)`,
 				];
@@ -1807,6 +1824,21 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 				}
 				return;
 			}
+			if (sub === "background-watch") {
+				if (val === "on" || val === "off") {
+					const next = saveConfig({ backgroundWatch: val === "on" });
+					if (!next.backgroundWatch) ctx.stopBackgroundWatchers();
+					ui?.notify(
+						next.backgroundWatch
+							? "background-watch on. Live agy background task logs will wake the session after going quiet."
+							: "background-watch off. Active watchers stopped; no agy-background-task wakes will fire.",
+						"info",
+					);
+				} else {
+					ui?.notify(`background-watch: ${loadConfig().backgroundWatch ? "on" : "off"}\nusage: /agy background-watch on|off`, "info");
+				}
+				return;
+			}
 
 			if (sub === "thinking") {
 				if (val === "low" || val === "medium" || val === "high") {
@@ -1938,6 +1970,14 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 			values: ["on", "off"],
 		},
 		{
+			id: "background-watch",
+			label: "Background task watcher",
+			description:
+				"Poll agy's .system_generated/tasks/ logs after turns with run_command and inject an agy-background-task wake when live tasks go quiet. off disables all watcher polling and wake messages immediately.",
+			currentValue: config.backgroundWatch ? "on" : "off",
+			values: ["on", "off"],
+		},
+		{
 			id: "acp-session-timeout",
 			label: "ACP session timeout (ms)",
 			description:
@@ -1988,6 +2028,8 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 							pending.digest = newValue === "on";
 						} else if (id === "system-prompt") {
 							pending.systemPrompt = newValue === "on";
+						} else if (id === "background-watch") {
+							pending.backgroundWatch = newValue === "on";
 						} else if (id === "acp-session-timeout") {
 							pending.acp = {
 								...pending.acp,
@@ -2036,6 +2078,7 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 
 	try {
 		const next = saveConfig(pending);
+		if (pending.backgroundWatch === false) ctx.stopBackgroundWatchers();
 		const changed = [
 			pending.mode ? `mode=${next.mode}` : null,
 			pending.readOnly !== undefined ? `readOnly=${next.readOnly ? "on" : "off"}` : null,
@@ -2049,6 +2092,7 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 			pending.bridgeTools !== undefined ? `bridge=${next.bridgeTools}` : null,
 			pending.digest !== undefined ? `digest=${next.digest ? "on" : "off"}` : null,
 			pending.systemPrompt !== undefined ? `system-prompt=${next.systemPrompt ? "on" : "off"}` : null,
+			pending.backgroundWatch !== undefined ? `background-watch=${next.backgroundWatch ? "on" : "off"}` : null,
 			pending.turnTimeoutMin !== undefined ? `turn cap=${next.turnTimeoutMin === 0 ? "off" : `${next.turnTimeoutMin}m`}` : null,
 			pending.acp?.sessionTimeoutMs !== undefined ? `ACP session timeout=${next.acp.sessionTimeoutMs}ms` : null,
 			pending.acp?.sessionRetryOnTimeout !== undefined

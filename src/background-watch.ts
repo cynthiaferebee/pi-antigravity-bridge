@@ -64,7 +64,7 @@ export function looksBackgroundNativeCall(args: Record<string, unknown>): boolea
 	return typeof v === "number" && Number.isFinite(v) && v > 0;
 }
 
-export type WatchOutcome = "settled" | "gaveup";
+export type WatchOutcome = "settled" | "gaveup" | "spurious";
 
 export interface WakeTaskView {
 	id: number;
@@ -99,23 +99,44 @@ export function armBackgroundWatch(opts: BackgroundWatchOptions): BackgroundWatc
 
 	const loop = async (): Promise<void> => {
 		const tracked = new Map<number, TrackedTask>();
+		const ignoredIdle = new Map<number, { bytes: number; modifiedMs: number }>();
 		let everSeen = false;
+		let firstPoll = true;
 		while (!stopped) {
 			if (now() - startedAt >= capMs) {
 				await finish("gaveup", tracked);
 				return;
 			}
 			let tasks: AgyTask[];
+			let scanOk = false;
 			try {
 				tasks = await opts.listTasks(opts.conversationDir);
+				scanOk = true;
 			} catch (err) {
 				opts.log?.("background-watch-scan-error", { conversationId: opts.conversationId, error: err instanceof Error ? err.message : String(err) }, "warn");
 				tasks = [];
 			}
 			const current = tasks.filter((t) => t.modifiedMs >= opts.turnStartMs);
-			if (current.length > 0) everSeen = true;
+			const currentIds = new Set(current.map((t) => t.id));
+			for (const id of [...ignoredIdle.keys()]) {
+				if (!currentIds.has(id)) ignoredIdle.delete(id);
+			}
 			const seen = new Set<number>();
 			for (const t of current) {
+				const ignored = ignoredIdle.get(t.id);
+				if (ignored) {
+					if (!t.active && t.bytes === ignored.bytes && t.modifiedMs === ignored.modifiedMs) {
+						continue;
+					}
+					// Activity resumed on a previously idle log; promote into tracked.
+					ignoredIdle.delete(t.id);
+				} else if (firstPoll && t.livenessKnown && !t.active) {
+					// Already inactive at turn end (finished or killed in-turn):
+					// ignore unless it becomes active or grows on a later poll.
+					ignoredIdle.set(t.id, { bytes: t.bytes, modifiedMs: t.modifiedMs });
+					continue;
+				}
+				everSeen = true;
 				seen.add(t.id);
 				const prev = tracked.get(t.id);
 				if (!prev || prev.task.bytes !== t.bytes || prev.task.modifiedMs !== t.modifiedMs) {
@@ -124,13 +145,16 @@ export function armBackgroundWatch(opts: BackgroundWatchOptions): BackgroundWatc
 					prev.task = t;
 				}
 			}
+			if (scanOk) firstPoll = false;
 			for (const id of [...tracked.keys()]) {
 				if (!seen.has(id)) tracked.delete(id);
 			}
 			if (!everSeen) {
 				if (now() - startedAt >= quietMs) {
-					// Spurious arm: the flagged call left no task log (foreground or
-					// instant completion). Silent stop, no wake.
+					// Spurious arm: the flagged call left no live task log (foreground,
+					// instant completion, or already finished/killed in-turn). Settle
+					// the persisted record silently without waking the pane.
+					opts.onSettle?.({ outcome: "spurious", taskIds: [] });
 					opts.log?.("background-watch-spurious", { conversationId: opts.conversationId }, "info");
 					stopped = true;
 					return;

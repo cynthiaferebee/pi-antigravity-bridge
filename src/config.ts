@@ -205,6 +205,12 @@ export interface AgyConfig {
 	 *  round-trip; this covers the rest. Default auto (off until a
 	 *  third-party permission extension is detected). See docs/TODO.md 2.5. */
 	approvals: GateConfig;
+	/** Arm the filesystem background-task watcher after turns that used
+	 *  run_command (WaitMsBeforeAsync). Default true. Set false (or
+	 *  AGY_BACKGROUND_WATCH=0/false/off) to disable all watcher polling and
+	 *  agy-background-task wake messages. Takes effect immediately on next
+	 *  turn and on session_start re-arm. */
+	backgroundWatch: boolean;
 }
 
 const DEFAULTS: AgyConfig = {
@@ -222,6 +228,7 @@ const DEFAULTS: AgyConfig = {
 	turnTimeoutMin: 0, // placeholder: the real default is resolved per loadConfig call (defaultTurnTimeoutMin)
 	inactivityTimeoutMin: 5,
 	approvals: { gateMode: "auto", mode: "ask" },
+	backgroundWatch: true,
 	acp: {
 		usageEstimate: "estimate",
 		sessionTimeoutMs: 20_000,
@@ -429,6 +436,15 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 	// result means agy's default agent.
 	const agent = normalizeAgyAgentName(process.env.AGY_AGENT ?? file.agent);
 
+	const envBgWatch = process.env.AGY_BACKGROUND_WATCH;
+	const backgroundWatch = envBgWatch !== undefined
+		? ["1", "true", "on"].includes(envBgWatch.trim().toLowerCase())
+		: typeof file.backgroundWatch === "boolean"
+			? file.backgroundWatch
+			: typeof file.backgroundWatch === "string"
+				? ["1", "true", "on"].includes((file.backgroundWatch as string).trim().toLowerCase())
+				: DEFAULTS.backgroundWatch;
+
 	return {
 		engine,
 		acp,
@@ -447,6 +463,7 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 		inactivityTimeoutMin,
 		agent,
 		approvals: { gateMode, mode: gateAskMode },
+		backgroundWatch,
 		patchCleanupNotified: file.patchCleanupNotified === true,
 	};
 }
