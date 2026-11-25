@@ -25,6 +25,7 @@ import type { AcpPermissionHandler } from "./connection.js";
 import { JsonRpcTimeoutError } from "./jsonrpc.js";
 import { KNOWN_STOP_REASONS, mapStopReason, mapUpdate, TextAccumulator, type AcpEditDiff } from "./events.js";
 import { redactText } from "../redact.js";
+import { contextCorrectedUsage } from "../stream-events.js";
 import { estimateTokens, synthesizeUsage } from "./usage-estimate.js";
 import type {
 	AgyUsage,
@@ -896,24 +897,15 @@ export class AcpDriver implements TurnDriver {
 		return usage;
 	}
 
-	/** Keep PromptResponse.usage billing fields, replace only the context
-	 *  total. Occupancy frames win; otherwise derive (issue #12, derivation
-	 *  in AGENTS.md). */
+	/** Normalize PromptResponse.usage from multi-inference billing sums into
+	 *  single-inference context occupancy (total_tokens, input_tokens, and
+	 *  cache_read_tokens) so pi's gauge and isContextOverflow() never false-fire
+	 *  on summed cacheRead/input across tool-call batches. */
 	#contextCorrectedUsage(turn: ActiveTurn, usage: AgyUsage): AgyUsage {
-		return { ...usage, total_tokens: turn.contextUsed ?? this.#derivedContextTokens(turn, usage) };
-	}
-
-	/** PromptResponse.usage sums input+cacheRead+output over EVERY inference
-	 *  of the prompt, but pi reads Usage.totalTokens as the live context
-	 *  length. Each inference's cacheRead is at least the warm prefix C0, so
-	 *  the batch average lower-bounds C0 and added content reaches the total
-	 *  through the Σinput term; exact at one batch (the raw aggregate). Full
-	 *  derivation in AGENTS.md. */
-	#derivedContextTokens(turn: ActiveTurn, usage: AgyUsage): number {
-		const input = usage.input_tokens ?? 0;
-		const output = usage.output_tokens ?? 0;
-		const cacheRead = usage.cache_read_tokens ?? 0;
-		return input + output + Math.ceil(cacheRead / (turn.toolBatches + 1));
+		return contextCorrectedUsage(usage, {
+			toolBatches: turn.toolBatches,
+			contextUsed: turn.contextUsed,
+		});
 	}
 
 	#log(msg: string, data?: unknown): void {

@@ -1,7 +1,7 @@
 {
   "name": "@estebanforge/pi-antigravity-bridge",
-  "version": "1.12.1-local.1",
-  "description": "Local patched fork of @estebanforge/pi-antigravity-bridge 1.12.1 (backgroundWatch toggle + ignore already-inactive task logs at arm time).",
+  "version": "1.12.1-local.2",
+  "description": "Local patched fork of @estebanforge/pi-antigravity-bridge 1.12.1 (backgroundWatch toggle, single-turn usage normalization, session_compact unbind).",
   "keywords": [
     "pi-package",
     "pi-extension",

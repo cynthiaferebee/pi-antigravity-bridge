@@ -102,6 +102,47 @@ function isUsage(u: unknown): u is AgyUsage {
 	return typeof u === "object" && u !== null;
 }
 
+/** Normalize a multi-inference turn's billing usage into single-inference context
+ *  occupancy so pi's gauge (`totalTokens`) and `isContextOverflow()`
+ *  (`input + cacheRead > contextWindow`) never see summed multi-inference counts.
+ *
+ *  - `toolBatches`: number of tool-call inference batches in this turn (0 = single
+ *    inference, divisor = 1). `cache_read_tokens` is divided by `toolBatches + 1`.
+ *  - `contextUsed`: authoritative context occupancy from an ACP `usage_update`
+ *    frame when available; wins over the derived total.
+ *  - Invariant: `input_tokens + cache_read_tokens <= total_tokens` whenever
+ *    `total_tokens` is non-negative (scaling `input_tokens` and `cache_read_tokens`
+ *    proportionally if their sum still exceeds `contextUsed`). */
+export function contextCorrectedUsage(
+	usage: AgyUsage,
+	opts: { toolBatches?: number; contextUsed?: number } = {},
+): AgyUsage {
+	const rawInput = usage.input_tokens ?? 0;
+	const rawOutput = usage.output_tokens ?? 0;
+	const rawCacheRead = usage.cache_read_tokens ?? 0;
+	const divisor = Math.max(1, (opts.toolBatches ?? 0) + 1);
+
+	let cacheRead = rawCacheRead > 0 ? Math.ceil(rawCacheRead / divisor) : rawCacheRead;
+	let input = rawInput;
+	const derivedTotal = input + rawOutput + cacheRead;
+	const total = opts.contextUsed ?? derivedTotal;
+
+	if (total >= 0 && input + cacheRead > total) {
+		const sum = input + cacheRead;
+		if (sum > 0) {
+			cacheRead = Math.floor((cacheRead * total) / sum);
+			input = total - cacheRead;
+		}
+	}
+
+	return {
+		...usage,
+		...(usage.input_tokens !== undefined ? { input_tokens: input } : {}),
+		...(usage.cache_read_tokens !== undefined ? { cache_read_tokens: cacheRead } : {}),
+		total_tokens: total,
+	};
+}
+
 /** Map agy usage onto pi-ai's Usage (cost stays zero: subscription quota). */
 export function toPiUsage(
 	u: AgyUsage | undefined,

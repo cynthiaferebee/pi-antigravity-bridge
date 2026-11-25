@@ -445,6 +445,29 @@ export function sessionKey(
 	return base + (engine === "acp" ? "@acp" : "");
 }
 
+/** Clear the bound agy conversation for a single pi session after pi compacts
+ *  its transcript. Only deletes this session's key (never other sessions).
+ *  The next turn sees no binding, opens a fresh agy conversation with the
+ *  system-prompt gate re-armed, and delivers pi's compaction summary via the
+ *  G1 context digest. */
+export function unbindSessionForCompact(params: {
+	store: SessionStore;
+	sessionId: string | undefined;
+	cwd: string;
+	engine: "stream-json" | "acp";
+}): { key: string; unboundConversationId: string | null } {
+	const key = sessionKey(
+		params.sessionId ? { sessionId: params.sessionId } : undefined,
+		params.cwd,
+		params.engine,
+	);
+	const existing = params.store.get(key);
+	if (!existing) return { key, unboundConversationId: null };
+	params.store.delete(key);
+	stagedAgentByConversation.delete(existing.conversationId);
+	return { key, unboundConversationId: existing.conversationId };
+}
+
 /** Track which content block is currently open so we close-on-switch.
  *  At most one of textIdx / thinkingIdx is non-null at a time. */
 export interface BlockState {

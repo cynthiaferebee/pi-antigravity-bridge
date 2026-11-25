@@ -47,6 +47,7 @@ import {
 	formatEscalatedAck,
 	formatPollAnswer,
 	sessionKey,
+	unbindSessionForCompact,
 	type NativeDisplayEvent,
 } from "../src/provider.js";
 import { handoffToast } from "../src/handoff-toast.js";
@@ -619,6 +620,33 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	pi.on("session_shutdown", () => {
 		backgroundWatchDisposed = true;
 		stopAllBackgroundWatchers();
+	});
+	// Pi compaction resets pi's local transcript to [summary] + [recent turns].
+	// Drop ONLY this pi session's bound agy conversationId so the next turn
+	// starts a fresh agy conversation seeded with the system prompt and pi's
+	// compaction summary instead of resuming the bloated old backend history.
+	pi.on("session_compact", (event, ctx) => {
+		try {
+			const sm = ctx.sessionManager as { getSessionId?: () => string };
+			const sid = sm.getSessionId?.();
+			const { key, unboundConversationId } = unbindSessionForCompact({
+				store,
+				sessionId: sid,
+				cwd: ctx.cwd,
+				engine,
+			});
+			if (unboundConversationId) {
+				backgroundWatchers.get(unboundConversationId)?.stop();
+				backgroundWatchers.delete(unboundConversationId);
+				fileLog.log(
+					"session-compact-unbind",
+					{ key, conversation: unboundConversationId, reason: event.reason, willRetry: event.willRetry },
+					"info",
+				);
+			}
+		} catch (err) {
+			fileLog.log("session-compact-unbind-error", { error: err instanceof Error ? err.message : String(err) }, "warn");
+		}
 	});
 	// Model-switch handoff toast: entering an unbound antigravity model
 	// mid-session opens a fresh agy conversation on the next turn; the

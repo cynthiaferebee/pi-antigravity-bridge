@@ -16,7 +16,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { parseAgyLine } from "./stream-events.js";
+import { contextCorrectedUsage, parseAgyLine } from "./stream-events.js";
 import { isKnownNoiseLine, MAX_FRAME_BYTES, stripGluedNoise } from "./frame-guard.js";
 import { bridgeMcpConfigDir, bridgeMcpConfigExists } from "./mcp-server.js";
 import { gateHooksStaged } from "./approval-hook.js";
@@ -89,6 +89,9 @@ interface ActiveTurn {
 	 *  blocked waiting on the MCP HTTP response and produces no output, so
 	 *  inactivity is EXPECTED while parked. */
 	parks: number;
+	/** Tool-call inference batches seen this turn; feeds contextCorrectedUsage. */
+	toolBatches: number;
+	toolBatchOpen: boolean;
 }
 
 /** The skip-permissions flag actually passed to agy. Plan mode never
@@ -380,6 +383,8 @@ export class StreamDriver implements TurnDriver {
 			sawModelStep: false,
 			cumulativeText: undefined,
 			parks: 0,
+			toolBatches: 0,
+			toolBatchOpen: false,
 			startedAt: Date.now(),
 		};
 		if (request.signal) {
@@ -616,6 +621,7 @@ export class StreamDriver implements TurnDriver {
 				}
 				if (s.step_type === "agent_response") {
 					turn.sawModelStep = true;
+					turn.toolBatchOpen = false;
 					const text =
 						typeof s.text_delta === "string"
 							? s.text_delta
@@ -636,6 +642,10 @@ export class StreamDriver implements TurnDriver {
 							? (s.tool_info.parameters as Record<string, unknown>)
 							: {};
 					if (s.state === "ACTIVE") {
+						if (!turn.toolBatchOpen) {
+							turn.toolBatches += 1;
+							turn.toolBatchOpen = true;
+						}
 						emit(turn, { type: "tool_start", stepId: s.step_index, name, args });
 					} else if (s.state === "DONE") {
 						emit(turn, {
@@ -662,7 +672,13 @@ export class StreamDriver implements TurnDriver {
 				turn.sawResult = true;
 				const r = parsed.result;
 				if (r.conversation_id) turn.conversationId = r.conversation_id;
-				if (r.usage) turn.usage = r.usage;
+				const correctedUsage = r.usage
+					? contextCorrectedUsage(r.usage, { toolBatches: turn.toolBatches })
+					: undefined;
+				if (correctedUsage) {
+					turn.usage = correctedUsage;
+					emit(turn, { type: "usage", usage: correctedUsage });
+				}
 				// agy reports SUCCESS on live stream-json runs (OK seen in older builds).
 				const ok = r.status === "OK" || r.status === "SUCCESS";
 				const status = ok ? "OK" : "ERROR";
@@ -678,7 +694,7 @@ export class StreamDriver implements TurnDriver {
 					status,
 					response,
 					error: status === "ERROR" ? (r.error ?? "agy reported an error") : undefined,
-					usage: r.usage ?? turn.usage,
+					usage: correctedUsage ?? turn.usage,
 					finished: true,
 					aborted: false,
 				});

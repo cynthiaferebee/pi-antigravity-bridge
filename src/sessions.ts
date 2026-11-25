@@ -194,4 +194,9 @@ export class SessionStore {
 	get size(): number {
 		return Object.keys(this.cache).length;
 	}
+
+	/** Wait for all queued disk writes to settle (used in tests). */
+	flush(): Promise<void> {
+		return this.writeChain;
+	}
 }
