@@ -216,7 +216,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	let mcpHandle: McpServerHandle | null = null;
 	// Session-only visibility overrides; never change either application's MCP config.
 	const hiddenBridgeTools = new Set<string>();
-	const getBridgeTools = () => bridgedPiTools(pi.getAllTools(), pi.getActiveTools(), loadConfig().bridgeTools, hiddenBridgeTools);
+	const getBridgeTools = () =>
+		bridgedPiTools(pi.getAllTools(), pi.getActiveTools(), loadConfig().bridgeTools, hiddenBridgeTools, engine);
 	// Approval-gate hook script (per-pid, token embedded). Written at session
 	// start when the gate is active; removed at session_shutdown.
 	let gateScriptPath: string | null = null;
@@ -682,6 +683,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		roundTrips,
 		replay,
 		nativeActive,
+		hasActiveTool: (name) => pi.getActiveTools().includes(name),
 		onNativeEvent,
 		onNativeBackground: (info) => armConversationWatcher(info.conversationId, info.turnStartMs),
 		roster,
@@ -1765,7 +1767,7 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 						"info",
 					);
 				} else {
-					ui?.notify(`bridge: ${loadConfig().bridgeTools}\nusage: /agy bridge all|mcp|none\n  all: active non-builtin pi tools. mcp: active pi-mcp-adapter tools + skills. none: bridge off.`, "info");
+					ui?.notify(`bridge: ${loadConfig().bridgeTools}\nusage: /agy bridge all|mcp|none\n  all: active non-builtin pi tools (ACP: pi's default builtins too, declared directly). mcp: active pi-mcp-adapter tools + skills. none: bridge off.`, "info");
 				}
 				return;
 			}
@@ -1969,7 +1971,7 @@ async function openAgyPicker(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promis
 			id: "bridge",
 			label: "Bridge tools",
 			description:
-				"Which pi tools the MCP bridge exposes to agy. all: every non-builtin tool (default). mcp: pi-mcp-adapter tools + skills. none: bridge off.",
+				"Which pi tools the MCP bridge exposes to agy. all: every non-builtin tool; on ACP also pi's default builtins (read, ls, grep, find, edit, write, bash) directly (default). mcp: pi-mcp-adapter tools + skills. none: bridge off.",
 			currentValue: config.bridgeTools,
 			values: ["all", "mcp", "none"],
 		},

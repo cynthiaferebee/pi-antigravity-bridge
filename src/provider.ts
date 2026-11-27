@@ -182,6 +182,15 @@ export const SYSTEM_PROMPT_END = "[END SYSTEM PROMPT]";
 export const TOOL_PRIORITY_NOTE =
 	"[Tool priority: this conversation runs inside pi, not as a standalone agy session; the user only sees what surfaces in pi. Native interactive tools, for example ask_question, never reach the user. When a Pi Bridge tool covers the same purpose, always use the Pi Bridge tool; for user questions use ask_user_question. Your native file tools such as view_file only read brain artifacts and reject real filesystem paths; for any path on the user's machine use the Pi Bridge tools (read, ls, grep, find, edit, execute). Image files are visible to you: the Pi Bridge read tool returns image files as visible images (png, jpg, webp, gif, bmp), so never claim you cannot view images. Extension Pi tools not declared directly are listed in bridge_tool_info; call bridge_tool_info to inspect their description and schema, then call bridge_call_tool to run them. When a bridge call answers STILL RUNNING, poll bridge_poll_result before doing other work: until you poll, the result (including any image) stays undelivered to you. Delegate subagent work the same way: when pi's tool list includes a delegation tool (for example subagent, Agent, agent_spawn, agent_wait, or subagent_run), always delegate through it and never through the native invoke_subagent, run_subagent, or manage_subagents; use native ones only if no pi delegation tool is listed, because native subagents run inside agy and are invisible to pi and anything watching it. Long-running bridge calls do not fail: after ~20 seconds the bridge answers STILL RUNNING with a callId; fetch the result with bridge_poll_result and poll until it lands. For work you already know is long, prefer exec_command's session-output pattern or background agents so you keep working while it runs.]";
 
+/** Appended after the tool-priority note when the ACP catalog declares pi's
+ *  seven default builtins directly (bridgeTools "all" on ACP with bash active).
+ *  On ACP, agy native run_command executes under agy's staged home without a
+ *  presence lock (breaking herdr-threads with session_claim_required) and is
+ *  killed by the 5-minute stall guard on long waits; pi's bridged bash tool
+ *  executes directly under pi with pi's Herdr seat env and poll escalation. */
+export const ACP_TOOL_NOTE =
+	"[ACP note: the Pi Bridge tools (read, ls, grep, find, edit, write, bash) are in your tool list; call them directly. Always use the Pi Bridge bash tool (never native run_command) for `herdr-threads` commands — native run_command runs under agy without a presence lock and fails with session_claim_required, whereas Pi Bridge bash runs directly under pi with pi's Herdr seat attribution — and for any command that may run longer than a minute (a silent native command past 5 minutes is killed by the stall guard, whereas Pi Bridge bash uses poll escalation). Keep native commands for short non-seat tasks only.]";
+
 /** Assemble the full agy prompt: system prompt block, pi-side digest, user
  *  prompt. Empty parts are dropped. Pure; exported for unit testing.
  *  Pass systemPrompt only on a fresh conversation (see runTurnDriver). */
@@ -189,10 +198,12 @@ export function buildFullPrompt(
 	systemPrompt: string | undefined,
 	digest: string,
 	prompt: string,
+	options?: { acpToolsDirect?: boolean },
 ): string {
 	const parts: string[] = [];
 	if (systemPrompt) {
-		parts.push(`${SYSTEM_PROMPT_PREAMBLE}\n\n${systemPrompt}\n\n${TOOL_PRIORITY_NOTE}\n\n${SYSTEM_PROMPT_END}`);
+		const note = options?.acpToolsDirect ? `${TOOL_PRIORITY_NOTE}\n\n${ACP_TOOL_NOTE}` : TOOL_PRIORITY_NOTE;
+		parts.push(`${SYSTEM_PROMPT_PREAMBLE}\n\n${systemPrompt}\n\n${note}\n\n${SYSTEM_PROMPT_END}`);
 	}
 	if (digest) {
 		parts.push(`${DIGEST_PREAMBLE}\n\n${digest}`);
@@ -509,6 +520,9 @@ export interface StreamSimpleDeps {
 	/** Whether a pi tool is active in the session; native re-exec toolCalls
 	 *  are only emitted for active builtins (else the wrapper). */
 	nativeActive?: (name: string) => boolean;
+	/** Probe whether a named pi tool is currently active (used to gate
+	 *  ACP_TOOL_NOTE on bash activity, matching upstream 7098514). */
+	hasActiveTool?: (name: string) => boolean;
 	/** Engine latched at extension load. When omitted, the per-call config
 	 *  read decides (tests); production wiring always passes it so a
 	 *  mid-session config flip cannot move one side of a parked turn. */
@@ -1213,6 +1227,7 @@ export interface DriverDeps {
 	roundTrips: ToolRoundTrips;
 	replay?: WrapperReplay;
 	nativeActive?: (name: string) => boolean;
+	hasActiveTool?: (name: string) => boolean;
 	onNativeEvent?: (event: NativeDisplayEvent) => void;
 	/** agy backgrounded native work this turn (WaitMsBeforeAsync arg seen).
 	 *  Fired once at the settled OK end of the turn so the extension can arm
@@ -1715,11 +1730,15 @@ async function runTurnDriver(
 		// Late/stranded image results ride driver.run images (the redelivery
 		// prompt is text-only); user-message images ride them on ACP natively
 		// and staged files on stream-json.
+		const acpToolsDirect =
+			deps.engine === "acp" &&
+			config.bridgeTools === "all" &&
+			(deps.hasActiveTool?.("bash") ?? deps.nativeActive?.("bash") ?? true);
 		const runImages = [...images, ...late.flatMap((l) => l.images ?? [])];
 		const fullPrompt =
 			(late.length > 0
 				? buildLateResultPrompt(late, prompt || undefined)
-				: buildFullPrompt(sysPrompt, embeddedDigest ? "" : digestFinal, prompt ?? "")) +
+				: buildFullPrompt(sysPrompt, embeddedDigest ? "" : digestFinal, prompt ?? "", { acpToolsDirect })) +
 			stageImageNote(runImages);
 		try {
 			handle = await deps.driver.run({
@@ -2040,6 +2059,7 @@ export function createStreamSimple(
 				roundTrips,
 				replay: deps.replay,
 				nativeActive: deps.nativeActive,
+				hasActiveTool: deps.hasActiveTool,
 				onNativeEvent: deps.onNativeEvent,
 				onNativeBackground: deps.onNativeBackground,
 				roster: deps.roster,

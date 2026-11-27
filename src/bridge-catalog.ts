@@ -1,4 +1,4 @@
-import type { BridgeTools } from "./config.js";
+import type { BridgeTools, Engine } from "./config.js";
 import { POLL_TOOL_NAME } from "./provider.js";
 import { ACTIVATE_SKILL_TOOL_NAME } from "./skills.js";
 
@@ -44,7 +44,11 @@ export function serializeToolSchema(parameters?: object): object {
  * the CURRENT Pi active set: /mcp and pi.setActiveTools() can change it mid-session.
  * A stale tools/call must not bypass a disabled Pi tool. */
 export function bridgedPiTools(
-	all: BridgeToolInfo[], active: readonly string[], mode: BridgeTools, hidden: ReadonlySet<string>,
+	all: BridgeToolInfo[],
+	active: readonly string[],
+	mode: BridgeTools,
+	hidden: ReadonlySet<string>,
+	engine: Engine = "stream-json",
 ): BridgeToolInfo[] {
 	if (mode === "none") return [];
 	const enabled = new Set(active);
@@ -55,7 +59,12 @@ export function bridgedPiTools(
 		!BRIDGE_INTERNAL_TOOLS.has(tool.name) &&
 		(mode === "mcp"
 			? /pi-mcp-adapter/.test(tool.sourceInfo?.source ?? "")
-			: tool.sourceInfo?.source !== "builtin"),
+			// ACP must declare pi's default builtins directly (backport of upstream
+			// EstebanForge/pi-extensions bf20fb8 + 7098514): ACP native tool calls
+			// execute agy-side without pi's parent process/seat env (breaking
+			// herdr-threads with session_claim_required) and bypass bridge poll
+			// escalation. Limited to the seven defaults; stream-json stays unchanged.
+			: tool.sourceInfo?.source !== "builtin" || (engine === "acp" && PI_DEFAULT_TOOLS.has(tool.name))),
 	);
 }
 
