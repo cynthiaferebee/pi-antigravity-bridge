@@ -63,7 +63,15 @@ import { detectPermissionGateExtensions, resolveGateMode } from "../src/approval
 import { hookScriptSource, removeGateHooks, stageGateHooks, sweepWorkspaceGateGroups } from "../src/approval-hook.js";
 import { StreamDriver } from "../src/driver.js";
 import { AcpDriver } from "../src/acp/driver.js";
-import { compactAcpSession, formatAcpCompactSummary } from "../src/acp/compact.js";
+import {
+	compactAcpSession,
+	evaluateAcpAutoCompact,
+	findLatestAssistantMessage,
+	formatAcpCompactSummary,
+	readPiCompactionSettings,
+	type AcpCompactEventRequest,
+	type AcpCompactResult,
+} from "../src/acp/compact.js";
 import { removeStagedAgyHome, stageAgyHome, sweepStagedAgyHomes, writeOwnBridgeEntry } from "../src/acp/home.js";
 import { cleanupManagedAcpInstall } from "../src/acp/setup.js";
 import { agyAuthenticationMessage } from "../src/agy-install.js";
@@ -623,6 +631,207 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		backgroundWatchDisposed = true;
 		stopAllBackgroundWatchers();
 	});
+	// Track the newest assistant timestamp (or wall clock) already compacted in
+	// place via ACP per session key, so pi's own _checkCompaction never fires a
+	// duplicate compaction right after agent_end or manual /agy compact.
+	const acpCompactedAtByKey = new Map<string, number>();
+	let acpCompactInFlight = false;
+
+	const runAcpCompact = async (opts: {
+		sessionId: string | undefined;
+		cwd: string;
+		modelId?: string;
+		thinkingLevel?: string;
+		focus?: string;
+		knownContextTokens?: number;
+		isBusy?: boolean;
+		ui?: ExtensionUIContext;
+		label: "manual" | "auto";
+		watermarkTimestamp?: number;
+		signal?: AbortSignal;
+	}): Promise<AcpCompactResult> => {
+		if (acpCompactInFlight) {
+			return {
+				ok: false,
+				reason: "busy",
+				message: "Antigravity compaction is already running.",
+			};
+		}
+		const config = loadConfig();
+		const modelEntry =
+			(opts.modelId ? entries.find((e) => e.id === opts.modelId) : undefined) ??
+			entries.find((e) => e.id === config.defaultModel) ??
+			entries[0] ??
+			null;
+		const agyModel = modelEntry?.full ?? opts.modelId ?? config.defaultModel;
+		const effort = modelEntry?.efforts?.length
+			? toAgyEffort(opts.modelId ? opts.thinkingLevel : config.defaultThinking, modelEntry.efforts)
+			: undefined;
+
+		let started = false;
+		acpCompactInFlight = true;
+		try {
+			const result = await compactAcpSession({
+				driver: acpDriver,
+				store,
+				engine,
+				sessionId: opts.sessionId,
+				cwd: opts.cwd,
+				model: agyModel,
+				effort,
+				mode: config.mode,
+				skipPermissions: config.skipPermissions,
+				timeoutMin: config.turnTimeoutMin,
+				inactivityMin: config.inactivityTimeoutMin,
+				focus: opts.focus,
+				knownContextTokens: opts.knownContextTokens,
+				isBusy: opts.isBusy,
+				signal: opts.signal,
+				onStart: () => {
+					started = true;
+					opts.ui?.setStatus("agy-compact", opts.ui.theme.fg("dim", "agy compacting…"));
+					if (opts.label === "auto") {
+						opts.ui?.notify("Auto-compacting Antigravity context…", "info");
+					} else {
+						opts.ui?.notify("Compacting Antigravity context…", "info");
+					}
+				},
+			});
+			if (!result.ok) {
+				const isRuntimeError = result.reason === "driver-error" || result.reason === "session-replaced";
+				fileLog.log(
+					opts.label === "auto" ? "agy-auto-compact-failed" : "agy-compact-failed",
+					{ reason: result.reason, message: result.message },
+					isRuntimeError ? "warn" : "info",
+				);
+				opts.ui?.notify(result.message, isRuntimeError ? "error" : "warning");
+				return result;
+			}
+			const key = sessionKey(opts.sessionId ? { sessionId: opts.sessionId } : undefined, opts.cwd, "acp");
+			const mark = Math.max(Date.now(), opts.watermarkTimestamp ?? 0);
+			acpCompactedAtByKey.set(key, mark);
+			const summary = formatAcpCompactSummary(result);
+			fileLog.log(
+				opts.label === "auto" ? "agy-auto-compact-ok" : "agy-compact-ok",
+				{
+					conversation: result.conversationId,
+					beforeTokens: result.beforeTokens,
+					afterTokens: result.afterTokens,
+					savedPct: result.savedPct,
+					hasFocus: Boolean(opts.focus),
+				},
+				"info",
+			);
+			pi.appendEntry<NativeDisplayEvent>("agy-native-event", {
+				name: opts.label === "auto" ? "compact (auto)" : "compact",
+				status: "completed",
+				output: result.response ? `${summary}\n\n${result.response}` : summary,
+			});
+			const prefix =
+				opts.label === "auto"
+					? "Auto-compacted Antigravity context"
+					: "Compacted Antigravity context";
+			opts.ui?.notify(`${prefix}: ${summary} (Ctx footer updates on next turn).`, "info");
+			return result;
+		} finally {
+			acpCompactInFlight = false;
+			if (started) opts.ui?.setStatus("agy-compact", undefined);
+		}
+	};
+
+	// Auto-compaction for Antigravity ACP sessions: mirrors pi's exact settings
+	// (enabled + contextWindow - reserveTokens, honoring modelOverrides), so
+	// tool-heavy sessions auto-compact reliably even when pi-side chat text is
+	// under keepRecentTokens (20,000).
+	pi.on("agent_end", async (event, ctx) => {
+		if (engine !== "acp") return;
+		if (ctx.model?.provider !== "antigravity") return;
+		const sm = ctx.sessionManager as { getSessionId?: () => string };
+		const sid = sm.getSessionId?.();
+		const key = sessionKey(sid ? { sessionId: sid } : undefined, ctx.cwd, "acp");
+		if (!store.get(key)?.conversationId) return;
+		const latestAssistant = findLatestAssistantMessage(event.messages);
+		const modelKey = `${ctx.model.provider}/${ctx.model.id}`;
+		const settings = readPiCompactionSettings({ modelKey, cwd: ctx.cwd });
+		const decision = evaluateAcpAutoCompact({
+			enabled: settings.enabled,
+			reserveTokens: settings.reserveTokens,
+			contextWindow: ctx.model.contextWindow ?? 0,
+			assistantMessage: latestAssistant,
+			lastCompactedTimestamp: acpCompactedAtByKey.get(key),
+		});
+		if (!decision.trigger) return;
+		await runAcpCompact({
+			sessionId: sid,
+			cwd: ctx.cwd,
+			modelId: ctx.model.id,
+			thinkingLevel: typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined,
+			knownContextTokens: decision.contextTokens ?? ctx.getContextUsage?.()?.tokens,
+			isBusy: false,
+			ui: ctx.ui,
+			label: "auto",
+			watermarkTimestamp: typeof latestAssistant?.timestamp === "number" ? latestAssistant.timestamp : undefined,
+		});
+	});
+
+	// Collision guard: prevent pi's threshold/overflow auto-compaction from
+	// double-compacting or unbinding an Antigravity ACP conversation right after
+	// ACP compacted it (or compact in place if a resumed session hits threshold
+	// during _prepareRun before any new agent_end).
+	pi.on("session_before_compact", async (event, ctx) => {
+		if (engine !== "acp") return;
+		if (event.reason !== "threshold" && event.reason !== "overflow") return;
+		if (ctx.model?.provider !== "antigravity") return;
+		const sm = ctx.sessionManager as { getSessionId?: () => string };
+		const sid = sm.getSessionId?.();
+		const key = sessionKey(sid ? { sessionId: sid } : undefined, ctx.cwd, "acp");
+		if (!store.get(key)?.conversationId) return;
+		const latestAssistant = findLatestAssistantMessage(event.branchEntries);
+		const lastTs = typeof latestAssistant?.timestamp === "number" ? latestAssistant.timestamp : 0;
+		const alreadyAt = acpCompactedAtByKey.get(key) ?? 0;
+		if (alreadyAt > 0 && alreadyAt >= lastTs) {
+			fileLog.log("acp-auto-compact-guard-cancel", { key, reason: event.reason }, "info");
+			return { cancel: true };
+		}
+		const res = await runAcpCompact({
+			sessionId: sid,
+			cwd: ctx.cwd,
+			modelId: ctx.model.id,
+			thinkingLevel: typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined,
+			knownContextTokens: ctx.getContextUsage?.()?.tokens,
+			isBusy: false,
+			ui: ctx.ui,
+			label: "auto",
+			watermarkTimestamp: lastTs,
+			signal: event.signal,
+		});
+		if (res.ok) return { cancel: true };
+		return;
+	});
+
+	// EventBus hook for sibling extensions (e.g. /compact-resume) to trigger
+	// native in-place ACP compaction on antigravity/* sessions.
+	pi.events.on("antigravity:compact", (raw) => {
+		if (engine !== "acp") return;
+		const req = raw as AcpCompactEventRequest | undefined;
+		if (!req || req.handled || typeof req.cwd !== "string") return;
+		const key = sessionKey(req.sessionId ? { sessionId: req.sessionId } : undefined, req.cwd, "acp");
+		if (!store.get(key)?.conversationId) return;
+		req.handled = true;
+		req.promise = runAcpCompact({
+			sessionId: req.sessionId,
+			cwd: req.cwd,
+			modelId: req.modelId,
+			thinkingLevel: req.thinkingLevel,
+			focus: req.focus,
+			knownContextTokens: req.knownContextTokens,
+			isBusy: false,
+			ui: activeUi ?? undefined,
+			label: "manual",
+			watermarkTimestamp: Date.now(),
+		});
+	});
+
 	// Pi compaction resets pi's local transcript to [summary] + [recent turns].
 	// Drop ONLY this pi session's bound agy conversationId so the next turn
 	// starts a fresh agy conversation seeded with the system prompt and pi's
@@ -637,6 +846,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				cwd: ctx.cwd,
 				engine,
 			});
+			acpCompactedAtByKey.delete(key);
 			if (unboundConversationId) {
 				backgroundWatchers.get(unboundConversationId)?.stop();
 				backgroundWatchers.delete(unboundConversationId);
@@ -725,6 +935,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		roster,
 		checkAgySetup,
 		stopBackgroundWatchers: stopAllBackgroundWatchers,
+		runAcpCompact,
 	});
 
 	// AskAntigravity tool: one-shot delegation to agy (ported from
@@ -1261,6 +1472,19 @@ interface AgyCommandCtx {
 	roster: SubagentRoster;
 	checkAgySetup: (ctx: { ui: ExtensionUIContext; mode: string }, engine: Engine, explicit?: boolean) => Promise<void>;
 	stopBackgroundWatchers: () => void;
+	runAcpCompact: (opts: {
+		sessionId: string | undefined;
+		cwd: string;
+		modelId?: string;
+		thinkingLevel?: string;
+		focus?: string;
+		knownContextTokens?: number;
+		isBusy?: boolean;
+		ui?: ExtensionUIContext;
+		label: "manual" | "auto";
+		watermarkTimestamp?: number;
+		signal?: AbortSignal;
+	}) => Promise<AcpCompactResult>;
 }
 
 interface PendingConfig {
@@ -1337,79 +1561,23 @@ function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 			// Direct subcommands work everywhere (headless + TUI).
 			if (sub === "compact") {
 				const focus = rawArgs.slice(sub.length).trim();
-				const config = loadConfig();
 				const activeModel = cmdCtx.model?.provider === "antigravity" ? cmdCtx.model.id : undefined;
-				const modelEntry =
-					(activeModel ? ctx.entries.find((e) => e.id === activeModel) : undefined) ??
-					ctx.entries.find((e) => e.id === config.defaultModel) ??
-					ctx.entries[0] ??
-					null;
-				const agyModel = modelEntry?.full ?? activeModel ?? config.defaultModel;
 				const piThinking = typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined;
-				const effort = modelEntry?.efforts?.length
-					? toAgyEffort(activeModel ? piThinking : config.defaultThinking, modelEntry.efforts)
-					: undefined;
 				const sm = cmdCtx.sessionManager as { getSessionId?: () => string };
 				const sessionId = sm.getSessionId?.();
 				const knownContextTokens = cmdCtx.getContextUsage?.()?.tokens;
-
-				let started = false;
-				try {
-					const result = await compactAcpSession({
-						driver: ctx.acpDriver,
-						store: ctx.store,
-						engine: ctx.engine,
-						sessionId,
-						cwd: cmdCtx.cwd,
-						model: agyModel,
-						effort,
-						mode: config.mode,
-						skipPermissions: config.skipPermissions,
-						timeoutMin: config.turnTimeoutMin,
-						inactivityMin: config.inactivityTimeoutMin,
-						focus: focus || undefined,
-						knownContextTokens,
-						isBusy: !cmdCtx.isIdle(),
-						onStart: () => {
-							started = true;
-							ui?.setStatus("agy-compact", ui.theme.fg("dim", "agy compacting…"));
-							ui?.notify("Compacting Antigravity context…", "info");
-						},
-					});
-					if (!result.ok) {
-						const isRuntimeError = result.reason === "driver-error" || result.reason === "session-replaced";
-						ctx.fileLog.log(
-							"agy-compact-failed",
-							{ reason: result.reason, message: result.message },
-							isRuntimeError ? "warn" : "info",
-						);
-						ui?.notify(result.message, isRuntimeError ? "error" : "warning");
-						return;
-					}
-					const summary = formatAcpCompactSummary(result);
-					ctx.fileLog.log(
-						"agy-compact-ok",
-						{
-							conversation: result.conversationId,
-							beforeTokens: result.beforeTokens,
-							afterTokens: result.afterTokens,
-							savedPct: result.savedPct,
-							hasFocus: Boolean(focus),
-						},
-						"info",
-					);
-					pi.appendEntry<NativeDisplayEvent>("agy-native-event", {
-						name: "compact",
-						status: "completed",
-						output: result.response ? `${summary}\n\n${result.response}` : summary,
-					});
-					ui?.notify(
-						`Compacted Antigravity context: ${summary} (Ctx footer updates on next turn).`,
-						"info",
-					);
-				} finally {
-					if (started) ui?.setStatus("agy-compact", undefined);
-				}
+				await ctx.runAcpCompact({
+					sessionId,
+					cwd: cmdCtx.cwd,
+					modelId: activeModel,
+					thinkingLevel: piThinking,
+					focus: focus || undefined,
+					knownContextTokens,
+					isBusy: !cmdCtx.isIdle(),
+					ui,
+					label: "manual",
+					watermarkTimestamp: Date.now(),
+				});
 				return;
 			}
 			if (sub === "clear") {

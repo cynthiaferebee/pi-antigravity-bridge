@@ -7,10 +7,175 @@
 // ignores Antigravity's native tool calls and refuses `/compact` on tool-heavy
 // sessions whose pi-side chat text stays under 20k chars/4 tokens.
 
+import fs from "node:fs";
+import path from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { AgyMode, Engine } from "../config.js";
 import type { TurnDriver } from "../driver-types.js";
 import { sessionKey } from "../provider.js";
 import type { SessionStore } from "../sessions.js";
+
+/** Matches pi-coding-agent's DEFAULT_COMPACTION_SETTINGS.reserveTokens. */
+export const DEFAULT_PI_COMPACTION_RESERVE_TOKENS = 16_384;
+
+export interface PiCompactionSettings {
+	enabled: boolean;
+	reserveTokens: number;
+}
+
+/** EventBus payload for `"antigravity:compact"` (used by `/compact-resume` and
+ *  other extensions to trigger native in-place ACP compaction without falling
+ *  through to pi's chat-only `prepareCompaction()`). */
+export interface AcpCompactEventRequest {
+	sessionId?: string;
+	cwd: string;
+	focus?: string;
+	modelId?: string;
+	thinkingLevel?: string;
+	knownContextTokens?: number;
+	handled?: boolean;
+	promise?: Promise<AcpCompactResult>;
+}
+
+interface RawCompactionBlock {
+	enabled?: unknown;
+	reserveTokens?: unknown;
+	modelOverrides?: Record<string, { reserveTokens?: unknown } | undefined>;
+}
+
+function readSettingsCompaction(filePath: string): RawCompactionBlock | undefined {
+	try {
+		if (!fs.existsSync(filePath)) return undefined;
+		const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as { compaction?: unknown };
+		if (parsed && typeof parsed.compaction === "object" && parsed.compaction !== null) {
+			return parsed.compaction as RawCompactionBlock;
+		}
+	} catch {
+		/* unreadable or invalid JSON: fall back to defaults */
+	}
+	return undefined;
+}
+
+function validTokenInt(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+/** Resolve pi's effective compaction settings (`enabled` and `reserveTokens`)
+ *  from global `<agentDir>/settings.json` merged with optional project
+ *  `<cwd>/.pi/settings.json`, matching pi's `SettingsManager` precedence:
+ *  modelOverrides[modelKey].reserveTokens → compaction.reserveTokens → 16384. */
+export function readPiCompactionSettings(params: {
+	modelKey?: string;
+	cwd?: string;
+	agentDir?: string;
+} = {}): PiCompactionSettings {
+	const globalDir = params.agentDir ?? getAgentDir();
+	const globalBlock = readSettingsCompaction(path.join(globalDir, "settings.json"));
+	const projectBlock = params.cwd
+		? readSettingsCompaction(path.join(params.cwd, ".pi", "settings.json"))
+		: undefined;
+
+	const enabled =
+		typeof projectBlock?.enabled === "boolean"
+			? projectBlock.enabled
+			: typeof globalBlock?.enabled === "boolean"
+				? globalBlock.enabled
+				: true;
+
+	const ordinary = validTokenInt(projectBlock?.reserveTokens) ?? validTokenInt(globalBlock?.reserveTokens);
+	const override = params.modelKey
+		? validTokenInt(projectBlock?.modelOverrides?.[params.modelKey]?.reserveTokens) ??
+			validTokenInt(globalBlock?.modelOverrides?.[params.modelKey]?.reserveTokens)
+		: undefined;
+
+	return {
+		enabled,
+		reserveTokens: override ?? ordinary ?? DEFAULT_PI_COMPACTION_RESERVE_TOKENS,
+	};
+}
+
+export interface AssistantMessageLike {
+	role?: string;
+	provider?: string;
+	stopReason?: string;
+	timestamp?: number;
+	errorMessage?: string;
+	usage?: {
+		totalTokens?: number;
+		input?: number;
+		output?: number;
+		cacheRead?: number;
+		cacheWrite?: number;
+	};
+}
+
+const OVERFLOW_ERROR_RE =
+	/context[_ ]?(length|window|limit)|too many tokens|token limit|maximum context|exceeds.*context/i;
+
+export interface AutoCompactDecision {
+	trigger: boolean;
+	reason?: "threshold" | "overflow";
+	contextTokens?: number;
+}
+
+/** Decide whether an Antigravity ACP turn should auto-compact, using the exact
+ *  same threshold rule as pi (`contextTokens > contextWindow - reserveTokens`)
+ *  plus watermark deduplication so the same assistant message never triggers
+ *  compaction twice. */
+export function evaluateAcpAutoCompact(params: {
+	enabled: boolean;
+	reserveTokens: number;
+	contextWindow: number;
+	assistantMessage: AssistantMessageLike | undefined;
+	lastCompactedTimestamp?: number;
+}): AutoCompactDecision {
+	if (!params.enabled) return { trigger: false };
+	const msg = params.assistantMessage;
+	if (!msg || msg.role !== "assistant" || msg.provider !== "antigravity") {
+		return { trigger: false };
+	}
+	if (msg.stopReason === "aborted") return { trigger: false };
+	if (
+		params.lastCompactedTimestamp !== undefined &&
+		typeof msg.timestamp === "number" &&
+		msg.timestamp <= params.lastCompactedTimestamp
+	) {
+		return { trigger: false };
+	}
+	if (msg.stopReason === "error" && OVERFLOW_ERROR_RE.test(msg.errorMessage ?? "")) {
+		return { trigger: true, reason: "overflow" };
+	}
+	const u = msg.usage;
+	const contextTokens = u
+		? u.totalTokens && u.totalTokens > 0
+			? u.totalTokens
+			: (u.input ?? 0) + (u.output ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0)
+		: 0;
+	if (params.contextWindow > 0 && contextTokens > 0) {
+		if (contextTokens > params.contextWindow) {
+			return { trigger: true, reason: "overflow", contextTokens };
+		}
+		if (contextTokens > params.contextWindow - params.reserveTokens) {
+			return { trigger: true, reason: "threshold", contextTokens };
+		}
+	}
+	return { trigger: false, contextTokens };
+}
+
+/** Extract the newest assistant message from either a messages array (`agent_end`)
+ *  or session branch entries (`session_before_compact`). */
+export function findLatestAssistantMessage(
+	items: ReadonlyArray<unknown> | undefined,
+): AssistantMessageLike | undefined {
+	if (!items) return undefined;
+	for (let i = items.length - 1; i >= 0; i--) {
+		const raw = items[i] as { type?: string; message?: AssistantMessageLike; role?: string } | undefined;
+		if (!raw || typeof raw !== "object") continue;
+		const msg = raw.type === "message" ? raw.message : raw;
+		if (msg && msg.role === "assistant") return msg;
+	}
+	return undefined;
+}
 
 export interface AcpCompactParams {
 	driver: TurnDriver;

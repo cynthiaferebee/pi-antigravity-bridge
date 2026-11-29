@@ -5,10 +5,14 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import {
+	DEFAULT_PI_COMPACTION_RESERVE_TOKENS,
 	buildAcpCompactPrompt,
 	compactAcpSession,
+	evaluateAcpAutoCompact,
+	findLatestAssistantMessage,
 	formatAcpCompactSummary,
 	formatCompactTokens,
+	readPiCompactionSettings,
 } from "../src/acp/compact.ts";
 import { sessionKey } from "../src/provider.ts";
 import { SessionStore } from "../src/sessions.ts";
@@ -354,4 +358,162 @@ test("compactAcpSession surfaces driver errors cleanly", async () => {
 	} finally {
 		cleanup();
 	}
+});
+
+test("readPiCompactionSettings merges global + project settings and respects modelOverrides", () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-pi-settings-test-"));
+	const agentDir = path.join(root, "agent");
+	const cwd = path.join(root, "proj");
+	fs.mkdirSync(agentDir, { recursive: true });
+	fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+	try {
+		// Defaults when no files exist:
+		assert.deepEqual(readPiCompactionSettings({ agentDir, cwd }), {
+			enabled: true,
+			reserveTokens: DEFAULT_PI_COMPACTION_RESERVE_TOKENS,
+		});
+
+		// Global settings + modelOverride:
+		fs.writeFileSync(
+			path.join(agentDir, "settings.json"),
+			JSON.stringify({
+				compaction: {
+					enabled: true,
+					reserveTokens: 50_000,
+					modelOverrides: {
+						"antigravity/gemini-4-neon": { reserveTokens: 120_000 },
+					},
+				},
+			}),
+		);
+		assert.deepEqual(
+			readPiCompactionSettings({ agentDir, cwd, modelKey: "antigravity/gemini-4-neon" }),
+			{ enabled: true, reserveTokens: 120_000 },
+		);
+		assert.deepEqual(
+			readPiCompactionSettings({ agentDir, cwd, modelKey: "antigravity/gemini-3.8-flash" }),
+			{ enabled: true, reserveTokens: 50_000 },
+		);
+
+		// Project settings override global:
+		fs.writeFileSync(
+			path.join(cwd, ".pi", "settings.json"),
+			JSON.stringify({
+				compaction: {
+					enabled: false,
+					modelOverrides: {
+						"antigravity/gemini-4-neon": { reserveTokens: 200_000 },
+					},
+				},
+			}),
+		);
+		assert.deepEqual(
+			readPiCompactionSettings({ agentDir, cwd, modelKey: "antigravity/gemini-4-neon" }),
+			{ enabled: false, reserveTokens: 200_000 },
+		);
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("evaluateAcpAutoCompact matches pi threshold/overflow rules and deduplicates by watermark", () => {
+	const baseMsg = {
+		role: "assistant",
+		provider: "antigravity",
+		stopReason: "stop",
+		timestamp: 1000,
+		usage: { totalTokens: 985_000, input: 10_000, cacheRead: 975_000 },
+	};
+	// Crosses 1,000,000 - 16,384 = 983,616 -> triggers threshold:
+	assert.deepEqual(
+		evaluateAcpAutoCompact({
+			enabled: true,
+			reserveTokens: 16_384,
+			contextWindow: 1_000_000,
+			assistantMessage: baseMsg,
+		}),
+		{ trigger: true, reason: "threshold", contextTokens: 985_000 },
+	);
+	// Same timestamp already compacted -> deduped (prevents double-compact):
+	assert.deepEqual(
+		evaluateAcpAutoCompact({
+			enabled: true,
+			reserveTokens: 16_384,
+			contextWindow: 1_000_000,
+			assistantMessage: baseMsg,
+			lastCompactedTimestamp: 1000,
+		}),
+		{ trigger: false },
+	);
+	// Newer turn above threshold -> triggers again:
+	assert.deepEqual(
+		evaluateAcpAutoCompact({
+			enabled: true,
+			reserveTokens: 16_384,
+			contextWindow: 1_000_000,
+			assistantMessage: { ...baseMsg, timestamp: 2000 },
+			lastCompactedTimestamp: 1000,
+		}),
+		{ trigger: true, reason: "threshold", contextTokens: 985_000 },
+	);
+	// Below threshold -> does not trigger:
+	assert.deepEqual(
+		evaluateAcpAutoCompact({
+			enabled: true,
+			reserveTokens: 16_384,
+			contextWindow: 1_000_000,
+			assistantMessage: { ...baseMsg, usage: { totalTokens: 251_967 } },
+		}),
+		{ trigger: false, contextTokens: 251_967 },
+	);
+	// Disabled in settings -> does not trigger:
+	assert.deepEqual(
+		evaluateAcpAutoCompact({
+			enabled: false,
+			reserveTokens: 16_384,
+			contextWindow: 1_000_000,
+			assistantMessage: baseMsg,
+		}),
+		{ trigger: false },
+	);
+	// Non-antigravity provider -> does not trigger:
+	assert.deepEqual(
+		evaluateAcpAutoCompact({
+			enabled: true,
+			reserveTokens: 16_384,
+			contextWindow: 1_000_000,
+			assistantMessage: { ...baseMsg, provider: "anthropic" },
+		}),
+		{ trigger: false },
+	);
+	// Explicit context-overflow error -> triggers overflow:
+	assert.deepEqual(
+		evaluateAcpAutoCompact({
+			enabled: true,
+			reserveTokens: 16_384,
+			contextWindow: 1_000_000,
+			assistantMessage: {
+				role: "assistant",
+				provider: "antigravity",
+				stopReason: "error",
+				timestamp: 3000,
+				errorMessage: "maximum context length exceeded",
+			},
+		}),
+		{ trigger: true, reason: "overflow" },
+	);
+});
+
+test("findLatestAssistantMessage handles both raw messages and session branch entries", () => {
+	const m1 = { role: "user", timestamp: 1 };
+	const m2 = { role: "assistant", provider: "antigravity", timestamp: 2 };
+	assert.equal(findLatestAssistantMessage([m1, m2]), m2);
+	assert.equal(
+		findLatestAssistantMessage([
+			{ type: "message", message: m1 },
+			{ type: "message", message: m2 },
+			{ type: "custom", customType: "agy-native-event" },
+		]),
+		m2,
+	);
 });
