@@ -33,6 +33,7 @@ import {
 	entriesFromRaw,
 	FALLBACK_MODELS,
 	loadModelCatalogRaw,
+	toAgyEffort,
 	toPiModel,
 	type AgyModelEntry,
 } from "../src/models.js";
@@ -62,6 +63,7 @@ import { detectPermissionGateExtensions, resolveGateMode } from "../src/approval
 import { hookScriptSource, removeGateHooks, stageGateHooks, sweepWorkspaceGateGroups } from "../src/approval-hook.js";
 import { StreamDriver } from "../src/driver.js";
 import { AcpDriver } from "../src/acp/driver.js";
+import { compactAcpSession, formatAcpCompactSummary } from "../src/acp/compact.js";
 import { removeStagedAgyHome, stageAgyHome, sweepStagedAgyHomes, writeOwnBridgeEntry } from "../src/acp/home.js";
 import { cleanupManagedAcpInstall } from "../src/acp/setup.js";
 import { agyAuthenticationMessage } from "../src/agy-install.js";
@@ -1314,7 +1316,7 @@ function statusText(ctx: AgyCommandCtx): string {
 		`  sessions:      ${ctx.store.size} bound`,
 		`  config:        ${configPath()}`,
 		"",
-		"Subcommands: /agy auth, /agy auth-manual, /agy engine stream-json|acp, /agy mode plan|accept-edits, /agy readonly on|off, /agy permissions on|off, /agy ask on|off, /agy model <alias>, /agy thinking low|medium|high, /agy agent <name|off>, /agy subagents, /agy quota, /agy artifacts [open <n|name>], /agy tasks [tail <id>], /agy bridge all|mcp|none, /agy tools [hide|show <name>|reset], /agy web on|off, /agy digest on|off, /agy system-prompt on|off, /agy background-watch on|off, /agy timeout <1-1440|off>, /agy patch-cleanup, /agy clear, /agy doctor",
+		"Subcommands: /agy compact [focus], /agy auth, /agy auth-manual, /agy engine stream-json|acp, /agy mode plan|accept-edits, /agy readonly on|off, /agy permissions on|off, /agy ask on|off, /agy model <alias>, /agy thinking low|medium|high, /agy agent <name|off>, /agy subagents, /agy quota, /agy artifacts [open <n|name>], /agy tasks [tail <id>], /agy bridge all|mcp|none, /agy tools [hide|show <name>|reset], /agy web on|off, /agy digest on|off, /agy system-prompt on|off, /agy background-watch on|off, /agy timeout <1-1440|off>, /agy patch-cleanup, /agy clear, /agy doctor",
 	].join("\n");
 }
 
@@ -1322,16 +1324,94 @@ function statusText(ctx: AgyCommandCtx): string {
 function registerAgyCommand(pi: ExtensionAPI, ctx: AgyCommandCtx): void {
 	pi.registerCommand("agy", {
 		description:
-			"Antigravity provider: doctor (health + settings), settings picker, clear sessions. Usage: /agy [doctor|auth|auth-manual|engine stream-json|acp|mode plan|accept-edits|readonly on|off|permissions on|off|ask on|off|model <alias>|thinking low|medium|high|agent <name|off>|subagents|quota|artifacts [open <n|name>]|tasks [tail <id>]|bridge all|mcp|none|tools [hide|show <name>|reset]|web on|off|digest on|off|system-prompt on|off|background-watch on|off|timeout <1-1440|off>|patch-cleanup|clear]",
+			"Antigravity provider: compact, doctor, settings picker, clear sessions. Usage: /agy [compact [focus]|doctor|auth|auth-manual|engine stream-json|acp|mode plan|accept-edits|readonly on|off|permissions on|off|ask on|off|model <alias>|thinking low|medium|high|agent <name|off>|subagents|quota|artifacts [open <n|name>]|tasks [tail <id>]|bridge all|mcp|none|tools [hide|show <name>|reset]|web on|off|digest on|off|system-prompt on|off|background-watch on|off|timeout <1-1440|off>|patch-cleanup|clear]",
 		handler: async (args, cmdCtx: ExtensionCommandContext) => {
 			const ui = cmdCtx.ui;
 			if (ui) activeUi = ui;
 			const mode = cmdCtx.mode;
-			const sub = (args ?? "").trim().split(/\s+/)[0]?.toLowerCase();
-			const val = (args ?? "").trim().split(/\s+/)[1]?.toLowerCase();
+			const rawArgs = (args ?? "").trim();
+			const sub = rawArgs.split(/\s+/)[0]?.toLowerCase();
+			const val = rawArgs.split(/\s+/)[1]?.toLowerCase();
 			ctx.fileLog.log("agy-command", { args }, "info");
 
 			// Direct subcommands work everywhere (headless + TUI).
+			if (sub === "compact") {
+				const focus = rawArgs.slice(sub.length).trim();
+				const config = loadConfig();
+				const activeModel = cmdCtx.model?.provider === "antigravity" ? cmdCtx.model.id : undefined;
+				const modelEntry =
+					(activeModel ? ctx.entries.find((e) => e.id === activeModel) : undefined) ??
+					ctx.entries.find((e) => e.id === config.defaultModel) ??
+					ctx.entries[0] ??
+					null;
+				const agyModel = modelEntry?.full ?? activeModel ?? config.defaultModel;
+				const piThinking = typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() : undefined;
+				const effort = modelEntry?.efforts?.length
+					? toAgyEffort(activeModel ? piThinking : config.defaultThinking, modelEntry.efforts)
+					: undefined;
+				const sm = cmdCtx.sessionManager as { getSessionId?: () => string };
+				const sessionId = sm.getSessionId?.();
+				const knownContextTokens = cmdCtx.getContextUsage?.()?.tokens;
+
+				let started = false;
+				try {
+					const result = await compactAcpSession({
+						driver: ctx.acpDriver,
+						store: ctx.store,
+						engine: ctx.engine,
+						sessionId,
+						cwd: cmdCtx.cwd,
+						model: agyModel,
+						effort,
+						mode: config.mode,
+						skipPermissions: config.skipPermissions,
+						timeoutMin: config.turnTimeoutMin,
+						inactivityMin: config.inactivityTimeoutMin,
+						focus: focus || undefined,
+						knownContextTokens,
+						isBusy: !cmdCtx.isIdle(),
+						onStart: () => {
+							started = true;
+							ui?.setStatus("agy-compact", ui.theme.fg("dim", "agy compacting…"));
+							ui?.notify("Compacting Antigravity context…", "info");
+						},
+					});
+					if (!result.ok) {
+						const isRuntimeError = result.reason === "driver-error" || result.reason === "session-replaced";
+						ctx.fileLog.log(
+							"agy-compact-failed",
+							{ reason: result.reason, message: result.message },
+							isRuntimeError ? "warn" : "info",
+						);
+						ui?.notify(result.message, isRuntimeError ? "error" : "warning");
+						return;
+					}
+					const summary = formatAcpCompactSummary(result);
+					ctx.fileLog.log(
+						"agy-compact-ok",
+						{
+							conversation: result.conversationId,
+							beforeTokens: result.beforeTokens,
+							afterTokens: result.afterTokens,
+							savedPct: result.savedPct,
+							hasFocus: Boolean(focus),
+						},
+						"info",
+					);
+					pi.appendEntry<NativeDisplayEvent>("agy-native-event", {
+						name: "compact",
+						status: "completed",
+						output: result.response ? `${summary}\n\n${result.response}` : summary,
+					});
+					ui?.notify(
+						`Compacted Antigravity context: ${summary} (Ctx footer updates on next turn).`,
+						"info",
+					);
+				} finally {
+					if (started) ui?.setStatus("agy-compact", undefined);
+				}
+				return;
+			}
 			if (sub === "clear") {
 				ctx.store.clear();
 				ui?.notify("Cleared all antigravity session bindings.", "info");
