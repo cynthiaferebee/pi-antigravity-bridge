@@ -6,7 +6,7 @@ export interface BridgeToolInfo {
 	name: string;
 	description?: string;
 	parameters?: object;
-	sourceInfo?: { source?: string };
+	sourceInfo?: { source?: string; path?: string };
 }
 
 export const TOOL_INFO_TOOL_NAME = "bridge_tool_info";
@@ -40,6 +40,23 @@ export function serializeToolSchema(parameters?: object): object {
 	}
 }
 
+/** Pi's built-in MCP / codemode / tool-search extensions share sourceInfo.source === "builtin"
+ * with default file/shell tools (read/bash/edit/write/grep/find/ls), distinguished by path or name. */
+const BUILTIN_MCP_PATHS = new Set(["builtin:mcp", "builtin:codemode", "builtin:tool-search"]);
+const BUILTIN_MCP_TOOL_NAMES = new Set([
+	"codemode",
+	"tool_search",
+	"list_mcp_resources",
+	"list_mcp_resource_templates",
+	"read_mcp_resource",
+]);
+
+export function isBuiltinMcpTool(tool: BridgeToolInfo): boolean {
+	const p = tool.sourceInfo?.path ?? "";
+	if (BUILTIN_MCP_PATHS.has(p)) return true;
+	return tool.name.startsWith("mcp__") || BUILTIN_MCP_TOOL_NAMES.has(tool.name);
+}
+
 /** The bridge has one live HTTP endpoint. Catalog and dispatch must both use
  * the CURRENT Pi active set: /mcp and pi.setActiveTools() can change it mid-session.
  * A stale tools/call must not bypass a disabled Pi tool. */
@@ -54,8 +71,8 @@ export function bridgedPiTools(
 		// our quota-burning one-shot wrappers must not tempt it through MCP.
 		!BRIDGE_INTERNAL_TOOLS.has(tool.name) &&
 		(mode === "mcp"
-			? /pi-mcp-adapter/.test(tool.sourceInfo?.source ?? "")
-			: tool.sourceInfo?.source !== "builtin"),
+			? /pi-mcp-adapter/.test(tool.sourceInfo?.source ?? "") || isBuiltinMcpTool(tool)
+			: tool.sourceInfo?.source !== "builtin" || isBuiltinMcpTool(tool)),
 	);
 }
 

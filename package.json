@@ -1,7 +1,7 @@
 {
   "name": "@estebanforge/pi-antigravity-bridge",
-  "version": "1.12.1-local.4",
-  "description": "Local patched fork of @estebanforge/pi-antigravity-bridge 1.12.1 (backgroundWatch toggle, single-turn usage normalization, session_compact unbind, /agy compact + ACP auto-compaction + compact-resume hook).",
+  "version": "1.12.1-local.5",
+  "description": "Local patched fork of @estebanforge/pi-antigravity-bridge 1.12.1 (backgroundWatch toggle, single-turn usage normalization, session_compact unbind, /agy compact + ACP auto-compaction + compact-resume hook, builtin MCP/codemode bridging).",
   "keywords": [
     "pi-package",
     "pi-extension",
