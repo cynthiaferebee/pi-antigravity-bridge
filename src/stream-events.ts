@@ -102,47 +102,6 @@ function isUsage(u: unknown): u is AgyUsage {
 	return typeof u === "object" && u !== null;
 }
 
-/** Normalize a multi-inference turn's billing usage into single-inference context
- *  occupancy so pi's gauge (`totalTokens`) and `isContextOverflow()`
- *  (`input + cacheRead > contextWindow`) never see summed multi-inference counts.
- *
- *  - `toolBatches`: number of tool-call inference batches in this turn (0 = single
- *    inference, divisor = 1). `cache_read_tokens` is divided by `toolBatches + 1`.
- *  - `contextUsed`: authoritative context occupancy from an ACP `usage_update`
- *    frame when available; wins over the derived total.
- *  - Invariant: `input_tokens + cache_read_tokens <= total_tokens` whenever
- *    `total_tokens` is non-negative (scaling `input_tokens` and `cache_read_tokens`
- *    proportionally if their sum still exceeds `contextUsed`). */
-export function contextCorrectedUsage(
-	usage: AgyUsage,
-	opts: { toolBatches?: number; contextUsed?: number } = {},
-): AgyUsage {
-	const rawInput = usage.input_tokens ?? 0;
-	const rawOutput = usage.output_tokens ?? 0;
-	const rawCacheRead = usage.cache_read_tokens ?? 0;
-	const divisor = Math.max(1, (opts.toolBatches ?? 0) + 1);
-
-	let cacheRead = rawCacheRead > 0 ? Math.ceil(rawCacheRead / divisor) : rawCacheRead;
-	let input = rawInput;
-	const derivedTotal = input + rawOutput + cacheRead;
-	const total = opts.contextUsed ?? derivedTotal;
-
-	if (total >= 0 && input + cacheRead > total) {
-		const sum = input + cacheRead;
-		if (sum > 0) {
-			cacheRead = Math.floor((cacheRead * total) / sum);
-			input = total - cacheRead;
-		}
-	}
-
-	return {
-		...usage,
-		...(usage.input_tokens !== undefined ? { input_tokens: input } : {}),
-		...(usage.cache_read_tokens !== undefined ? { cache_read_tokens: cacheRead } : {}),
-		total_tokens: total,
-	};
-}
-
 /** Map agy usage onto pi-ai's Usage (cost stays zero: subscription quota). */
 export function toPiUsage(
 	u: AgyUsage | undefined,
@@ -160,4 +119,43 @@ export function toPiUsage(
 	piUsage.output = u.output_tokens ?? piUsage.output;
 	piUsage.cacheRead = u.cache_read_tokens ?? piUsage.cacheRead;
 	piUsage.totalTokens = u.total_tokens ?? piUsage.input + piUsage.output;
+}
+
+/**
+ * Prevent pi-ai's silent-overflow detector (`isContextOverflow` Case 2) from
+ * false-triggering on multi-inference billing sums.
+ *
+ * In multi-step turns (several tool inferences inside one prompt), agy sums
+ * `input_tokens` and `cache_read_tokens` across every inference. `AcpDriver`
+ * keeps those billing fields while replacing `total_tokens` with single-turn
+ * context occupancy (issue #12). However, pi-ai's `isContextOverflow` ignores
+ * `totalTokens` and checks `usage.input + usage.cacheRead > contextWindow` on
+ * `stopReason === "stop"`, which triggers emergency overflow compaction at a
+ * fraction of the real context window.
+ *
+ * When live occupancy (`totalTokens`) fits inside `contextWindow` but
+ * `input + cacheRead` exceeds it, scale `input` and `cacheRead` proportionally
+ * to fit within the single-turn input budget (preserving the cache-hit ratio).
+ * Normal turns (`input + cacheRead <= contextWindow`) and genuine silent
+ * overflows (`totalTokens > contextWindow`) are left untouched.
+ */
+export function clampOverflowUsage(
+	usage: { input: number; output: number; cacheRead: number; totalTokens: number },
+	contextWindow: number | undefined,
+): void {
+	if (contextWindow === undefined || !Number.isFinite(contextWindow) || contextWindow <= 0) return;
+	if (!Number.isFinite(usage.totalTokens) || usage.totalTokens <= 0) return;
+	if (usage.totalTokens > contextWindow) return;
+	if (!Number.isFinite(usage.input) || !Number.isFinite(usage.cacheRead)) return;
+	if (usage.input < 0 || usage.cacheRead < 0) return;
+	const rawInput = usage.input + usage.cacheRead;
+	if (rawInput <= contextWindow) return;
+
+	const target =
+		Number.isFinite(usage.output) && usage.output >= 0 && usage.output < usage.totalTokens
+			? usage.totalTokens - usage.output
+			: usage.totalTokens;
+	const scaledInput = Math.min(target, Math.max(0, Math.round((usage.input / rawInput) * target)));
+	usage.input = scaledInput;
+	usage.cacheRead = target - scaledInput;
 }

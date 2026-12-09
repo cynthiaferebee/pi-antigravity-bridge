@@ -31,22 +31,27 @@ import {
 	type TranscriptContext,
 	type Usage,
 } from "@earendil-works/pi-ai";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import type { Api } from "@earendil-works/pi-ai";
 import type { DriverActivity, TurnDriver, TurnHandle } from "./driver-types.js";
 import { looksBackgroundNativeCall } from "./background-watch.js";
 import { SubagentRoster } from "./subagent-roster.js";
-import { toPiUsage } from "./stream-events.js";
+import { clampOverflowUsage, toPiUsage } from "./stream-events.js";
 import { mapAgyToolToNative } from "./native-tools.js";
+import { ACP_MUTATING_TOOLS } from "./native-fileops.js";
 import { toAgyEffort, type AgyModelEntry } from "./models.js";
-import { SessionStore } from "./sessions.js";
-import { detectQuotaNotice, quotaErrorMessage } from "./quota-notice.js";
-import { loadConfig } from "./config.js";
+import { AcpHistorySync, OutboundFrameBudgetError } from "./acp/history-sync.js";
+import { SessionStore, type AgySession } from "./sessions.js";
+import { detectQuotaNotice, detectStrictQuotaNotice, quotaErrorMessage } from "./quota-notice.js";
+import { authErrorMessage, detectAuthNotice, detectStrictAuthNotice, isAuthErrorMessage } from "./auth-state.js";
+import { redactText } from "./redact.js";
+import { DEFAULT_ACP_DIGEST_MAX_CHARS, loadConfig } from "./config.js";
 import { GATE_MARKER, mapNativeToShadow, stripMarkerFields } from "./approval-gate.js";
 import type { ApprovalDecision, ApprovalPayload, ApprovalParkApi } from "./mcp-server.js";
 import path from "node:path";
 import { TurnDiffContext, createExecGitOps, formatInlineDiff, parseEditToolInput } from "./diff-render.js";
-import { stageSyspromptAgent } from "./sysprompt-agent.js";
+import { carrierScrubInfo, stageSyspromptAgent } from "./sysprompt-agent.js";
 import { buildImageNote, stagePromptImages } from "./prompt-images.js";
 
 const DEFAULT_TIMEOUT_MIN = 10;
@@ -85,6 +90,20 @@ export function _resetObservationalMemoryWarnedForTesting(): void {
  *  staging (one dir per body) keeps sibling conversations from overwriting
  *  each other's files. */
 const stagedAgentByConversation = new Map<string, string>();
+// Update-cap churn warns once per session key (a warn toasts in the pi UI).
+// Never cleared: a compaction rotation keeps the same key, so a second churn
+// episode in the rotated conversation stays silent (the first warn already
+// told the user the prompt is churning).
+const sysCapWarned = new Set<string>();
+
+/** Per-session mid-park steering cursor: the context length the current turn
+ *  was dispatched with, and the transcript index past the last steer actually
+ *  delivered to agy. The moving first-pending-toolResult anchor alone misses
+ *  a steer that landed during an EARLIER park of a park chain: the anchor
+ *  moves to the newer park's toolResult, which sits after the steer, and the
+ *  settle claims it undelivered. Absent (pi restart mid-turn) the provider
+ *  falls back to the anchor rule. */
+const steerCursors = new Map<string, { dispatchedAt: number; deliveredThrough: number }>();
 
 /** Zero-usage helper. agy doesn't expose token counts; pi's cost math gets
  *  zeros (we're not billing through this provider). */
@@ -99,33 +118,80 @@ function zeroUsage(): Usage {
 	};
 }
 
-/** Extract the latest user message as a flat prompt string. agy maintains its
- *  own conversation history via --conversation, so we collapse pi's structured
- *  message to text. Returns null if the last message isn't a user message. */
-function extractUserPrompt(context: TranscriptContext): string | null {
-	const last = context.messages[context.messages.length - 1];
-	if (!last || last.role !== "user") return null;
-	const content = last.content;
-	if (typeof content === "string") return content;
-	// Flatten text blocks; images ride separately via extractImages (native
-	// blocks on ACP, staged files on stream-json via prompt-images.ts).
-	return content
-		.filter((b): b is { type: "text"; text: string } => b.type === "text")
-		.map((b) => b.text)
-		.join("\n")
-		.trim() || null;
+/** Flatten one message's text + image blocks (pi-ai ImageContent: base64
+ *  data + mimeType). The pre-#24 extraction shape, kept for the untrusted-
+ *  boundary fallback and the single-message resume paths. */
+function lastMessageParts(m: Message | undefined): { text: string | null; images: Array<{ data: string; mimeType: string }> } {
+	if (!m || m.role !== "user") return { text: null, images: [] };
+	if (typeof m.content === "string") return { text: m.content.trim() || null, images: [] };
+	const images: Array<{ data: string; mimeType: string }> = [];
+	const texts: string[] = [];
+	for (const b of m.content) {
+		if (b.type === "text") texts.push(b.text);
+		else if (b.type === "image") images.push({ data: b.data, mimeType: b.mimeType });
+	}
+	return { text: texts.join("\n").trim() || null, images };
 }
 
-/** Image blocks of the latest user message (pi-ai ImageContent: base64 data
- *  + mimeType). On the ACP engine they ride session/prompt as native
- *  content blocks; on stream-json they are staged to temp files and the
- *  prompt names the paths (see prompt-images.ts). */
-function extractImages(context: TranscriptContext): Array<{ data: string; mimeType: string }> {
-	const last = context.messages[context.messages.length - 1];
-	if (!last || last.role !== "user" || typeof last.content === "string") return [];
-	return last.content
-		.filter((b): b is { type: "image"; data: string; mimeType: string } => b.type === "image")
-		.map((b) => ({ data: b.data, mimeType: b.mimeType }));
+/** pi-side history shapes that can sit inside a trailing user run; a run
+ *  member matching one truncates the run to the messages after it. */
+function isBacklogUserShape(text: string): boolean {
+	return text.includes(COMPACTION_MARKER) || text.startsWith(BRANCH_SUMMARY_PREFIX) || text.startsWith(BASH_RUN_PREFIX);
+}
+
+/** The trailing run of role:"user" messages is the active turn: pi stacks
+ *  the prompt, queued nextTurn messages, and before_agent_start notes as
+ *  consecutive user messages, so reading only the LAST one dropped every
+ *  earlier prompt text and image (issue #24). The run is left-bounded by
+ *  the validated watermark: messages at or before it belong to turns agy
+ *  already saw (a failed pass never advances the watermark, so joining them
+ *  could re-execute a half-run task; they stay digest/continuity context).
+ *  A mismatched boundary fingerprint makes the count untrustworthy, so the
+ *  run collapses to the last message - the pre-#24 behavior - instead of
+ *  guessing. `texts` feeds the stream-json per-member truncation guard. */
+function extractTrailingUserRun(
+	messages: Message[],
+	watermark: number,
+	boundaryTrusted: boolean,
+): { prompt: string | null; images: Array<{ data: string; mimeType: string }>; runStart: number; texts: string[] } {
+	const last = messages.length - 1;
+	const empty = { prompt: null, images: [], runStart: messages.length, texts: [] };
+	if (last < 0 || messages[last].role !== "user") return empty;
+	if (!boundaryTrusted) {
+		const only = lastMessageParts(messages[last]);
+		return { prompt: only.text, images: only.images, runStart: last, texts: only.text ? [only.text] : [] };
+	}
+	let start = last;
+	while (start > 0 && messages[start - 1].role === "user") start--;
+	for (let i = start; i < messages.length; i++) {
+		if (isBacklogUserShape(blocksToText(messages[i].content))) start = i + 1;
+	}
+	if (watermark > start) start = watermark;
+	if (start > last) {
+		// The stored count reaches past the run (a transcript that shrank
+		// under a matching or stale boundary - pi's retry re-emits look
+		// exactly like this): the pre-#24 read is the only safe one.
+		const only = lastMessageParts(messages[last]);
+		return { prompt: only.text, images: only.images, runStart: last, texts: only.text ? [only.text] : [] };
+	}
+	const texts: string[] = [];
+	const images: Array<{ data: string; mimeType: string }> = [];
+	for (let i = start; i <= last; i++) {
+		const m = messages[i];
+		if (typeof m.content === "string") {
+			if (m.content.trim()) texts.push(m.content);
+			continue;
+		}
+		for (const b of m.content) {
+			if (b.type === "text") {
+				if (b.text.trim()) texts.push(b.text);
+			} else if (b.type === "image") {
+				images.push({ data: b.data, mimeType: b.mimeType });
+			}
+		}
+	}
+	const prompt = texts.join("\n\n").trim() || null;
+	return { prompt, images, runStart: start, texts };
 }
 
 // --- G1: pi-side context digest --------------------------------------------------
@@ -140,6 +206,14 @@ function extractImages(context: TranscriptContext): Array<{ data: string; mimeTy
 
 const COMPACTION_MARKER = "compacted into the following summary";
 
+/** pi's convertToLlm maps branch summaries and bash runs to role:"user", so
+ *  a watermark-0 transcript can hold them as backlog inside a trailing user
+ *  run. Neither contains COMPACTION_MARKER, so the run scan (issue #24)
+ *  needs their shapes too (core/messages.js BRANCH_SUMMARY_PREFIX /
+ *  bashExecutionToText). */
+const BRANCH_SUMMARY_PREFIX = "The following is a summary of a branch";
+const BASH_RUN_PREFIX = "Ran `";
+
 /** Synthetic prompt for a resume turn (issue #8): pi's retry dropped the
  *  failed attempt from the projected context (_omitRecoveryAttempt), leaving
  *  a toolResult or assistant tail with no live agy turn. The bound
@@ -150,6 +224,12 @@ const COMPACTION_MARKER = "compacted into the following summary";
  *  effects agy saw but pi never recorded. */
 export const RESUME_PROMPT =
 	"[The previous attempt of this turn failed and was discarded. Check your conversation history for the last step you completed, then continue the task from there. Do not repeat completed actions.]";
+
+/** Synthetic prompt for resuming into a fresh agy conversation right after pi
+ *  compacts mid-tool-loop (transcript ends in a toolResult or assistant
+ *  message after the bound conversation was rotated on session_compact). */
+export const COMPACTION_RESUME_PROMPT =
+	"[The conversation was compacted into a summary and moved to a fresh Antigravity session. Continue the task from the compaction summary and any recent context above without repeating completed actions.]";
 
 export const DIGEST_PREAMBLE =
 	"[The following is context from the broader pi session that this Antigravity turn was not directly spawned for: compaction summaries and turns handled by other providers or pi's own tools. Your own prior turns are already in your conversation history. Use this for continuity only.]";
@@ -163,11 +243,72 @@ export const DIGEST_PREAMBLE =
 // machine-level or project-level instructions. agy has no system-prompt flag
 // (verified against `agy --help`), so the only delivery path is the prompt
 // text. We prepend it as a delimited block on the FIRST prompt of a fresh
-// conversation only: agy keeps its own history, the block stays byte-identical
-// afterwards, and agy's server-side prompt cache keeps hitting.
+// conversation; on ACP a bound conversation whose prompt CHANGED mid-session
+// (plan-mode switches, context-hook rewrites, issue #45) ships one update
+// block, hashed on the session record so each change delivers exactly once.
+// agy history is append-only, so the update leaves the server-side prompt
+// cache prefix intact; stream-json keeps the fresh-only gate (its delivery is
+// a staged agent file fixed per process, and an inline block risks the
+// ~25KB silent drop).
 
 export const SYSTEM_PROMPT_PREAMBLE =
 	"[The following is the system prompt of the pi session that spawned this conversation: operating instructions plus project context (AGENTS.md files). Apply it for this whole conversation.]";
+
+export const SYSTEM_PROMPT_UPDATE_PREAMBLE =
+	"[The pi session's system prompt has changed. The block below supersedes every earlier pi system prompt block in this conversation: replace all previously stated pi operating instructions and project context with the block below and apply it from now on.]";
+
+/** Update-block ceiling per conversation. Guards a prompt that changes every
+ *  turn (timestamp lines, memory-injecting extensions): each update costs N
+ *  tokens of permanent context until compaction rotates the conversation, so
+ *  past the cap the conversation stays stale (the pre-#45 behavior) and the
+ *  churn warns once. */
+export const SYS_PROMPT_UPDATE_CAP = 8;
+
+export interface SysPromptPlanInput {
+	/** config.systemPrompt. */
+	enabled: boolean;
+	/** Updates ride prompt text: ACP only. */
+	engineIsAcp: boolean;
+	/** getCurrentSystemPrompt() for this turn; undefined = none. */
+	current: string | undefined;
+	/** A conversation is already bound to this session. */
+	bound: boolean;
+	storedHash: string | undefined;
+	storedUpdates: number | undefined;
+	/** Plain user-prompt dispatch (late strands, resume seeds and other
+	 *  synthetic prompts defer the update to the next plain turn). */
+	plain: boolean;
+}
+
+export interface SysPromptPlan {
+	ship: "fresh" | "update" | null;
+	capped: boolean;
+	/** Values to write on a delivered (settled OK / parked) turn; a null ship
+	 *  preserves the stored values, a legacy record adopts the baseline. */
+	claimHash: string | undefined;
+	claimUpdates: number | undefined;
+}
+
+export const hashSysPrompt = (sys: string): string => createHash("sha256").update(sys).digest("hex");
+
+/** Pure mid-session system-prompt decision table (issue #45). The digest and
+ *  sync paths both call this per turn; the claims land only on delivery
+ *  proof (settle OK / park), so a failed update turn re-ships next turn. */
+export function planSystemPrompt(i: SysPromptPlanInput, cap: number = SYS_PROMPT_UPDATE_CAP): SysPromptPlan {
+	const preserved: SysPromptPlan = { ship: null, capped: false, claimHash: i.storedHash, claimUpdates: i.storedUpdates };
+	if (!i.enabled || !i.current) return preserved;
+	const hash = hashSysPrompt(i.current);
+	if (!i.bound) return { ship: "fresh", capped: false, claimHash: hash, claimUpdates: 0 };
+	if (!i.engineIsAcp) return preserved;
+	// Record predates the field: adopt the current prompt as the baseline
+	// (at most one missed change from before the upgrade) instead of
+	// re-shipping the block to every existing conversation at once.
+	if (i.storedHash === undefined) return { ship: null, capped: false, claimHash: hash, claimUpdates: 0 };
+	if (hash === i.storedHash) return preserved;
+	if (!i.plain) return preserved;
+	if ((i.storedUpdates ?? 0) >= cap) return { ship: null, capped: true, claimHash: i.storedHash, claimUpdates: i.storedUpdates };
+	return { ship: "update", capped: false, claimHash: hash, claimUpdates: (i.storedUpdates ?? 0) + 1 };
+}
 
 export const SYSTEM_PROMPT_END = "[END SYSTEM PROMPT]";
 
@@ -180,19 +321,41 @@ export const SYSTEM_PROMPT_END = "[END SYSTEM PROMPT]";
  *  the user's machine must go through the bridge. Rides the systemPrompt
  *  gate: the note ships only when the system prompt ships. */
 export const TOOL_PRIORITY_NOTE =
-	"[Tool priority: this conversation runs inside pi, not as a standalone agy session; the user only sees what surfaces in pi. Native interactive tools, for example ask_question, never reach the user. When a Pi Bridge tool covers the same purpose, always use the Pi Bridge tool; for user questions use ask_user_question. Your native file tools such as view_file only read brain artifacts and reject real filesystem paths; for any path on the user's machine use the Pi Bridge tools (read, ls, grep, find, edit, execute). Image files are visible to you: the Pi Bridge read tool returns image files as visible images (png, jpg, webp, gif, bmp), so never claim you cannot view images. Extension Pi tools not declared directly are listed in bridge_tool_info; call bridge_tool_info to inspect their description and schema, then call bridge_call_tool to run them. When a bridge call answers STILL RUNNING, poll bridge_poll_result before doing other work: until you poll, the result (including any image) stays undelivered to you. Delegate subagent work the same way: when pi's tool list includes a delegation tool (for example subagent, Agent, agent_spawn, agent_wait, or subagent_run), always delegate through it and never through the native invoke_subagent, run_subagent, or manage_subagents; use native ones only if no pi delegation tool is listed, because native subagents run inside agy and are invisible to pi and anything watching it. Long-running bridge calls do not fail: after ~20 seconds the bridge answers STILL RUNNING with a callId; fetch the result with bridge_poll_result and poll until it lands. For work you already know is long, prefer exec_command's session-output pattern or background agents so you keep working while it runs.]";
+	"[Tool priority: this conversation runs inside pi, not as a standalone agy session; the user only sees what surfaces in pi. Native interactive tools, for example ask_question, never reach the user. When a Pi Bridge tool covers the same purpose, always use the Pi Bridge tool; for user questions use ask_user_question. Your native file tools such as view_file only read brain artifacts and reject real filesystem paths; for any path on the user's machine use the Pi Bridge tools (read, ls, grep, find, edit, write, bash). Image files are visible to you: the Pi Bridge read tool returns image files as visible images (png, jpg, webp, gif, bmp), so never claim you cannot view images. Extension Pi tools not declared directly are listed in bridge_tool_info; call bridge_tool_info to inspect their description and schema, then call bridge_call_tool to run them. When a bridge call answers STILL RUNNING, poll bridge_poll_result before doing other work: until you poll, the result (including any image) stays undelivered to you. If a poll answer tells you to stop polling and end your turn, obey it: the result is delivered as your next message. Delegate subagent work the same way: when pi's tool list includes a delegation tool (for example subagent, Agent, agent_spawn, agent_wait, or subagent_run), always delegate through it and never through the native invoke_subagent, run_subagent, or manage_subagents; use native ones only if no pi delegation tool is listed, because native subagents run inside agy and are invisible to pi and anything watching it. Long-running bridge calls do not fail: after ~20 seconds the bridge answers STILL RUNNING with a callId; fetch the result with bridge_poll_result and poll until it lands. Your turn ends when your reply ends, and pi never waits for agy's own wake-ups: never let a native run_command go to the background (keep WaitMsBeforeAsync at 0 for foreground runs and native commands under two minutes, since longer foreground waits hit pi's idle cap and kill the turn; wrap long commands in timeout and run anything longer through the Pi Bridge bash tool, which keeps it inside your turn, and poll bridge_poll_result if it answers STILL RUNNING) and never use the native schedule tool or timers. A task left running when you reply outlives your turn: its wake-up cannot call Pi Bridge tools, and a delegated subagent session is already gone when it fires.]";
 
 /** Assemble the full agy prompt: system prompt block, pi-side digest, user
  *  prompt. Empty parts are dropped. Pure; exported for unit testing.
  *  Pass systemPrompt only on a fresh conversation (see runTurnDriver). */
+/** Appended after the tool-priority note when the bridge runs in codemode
+ *  configuration: the engine's catalog has no direct file tools, so the
+ *  note's "use the Pi Bridge tools" instruction must be redirected into
+ *  scripts. */
+export const CODEMODE_NOTE =
+	"This conversation runs in codemode configuration: the direct Pi file tools (read, ls, grep, find, edit, write, bash) are not in your tool list; call them from inside codemode scripts as tools.read, tools.ls, tools.grep, tools.find, tools.edit, tools.write, tools.bash. Long or multi-step file work belongs in one script, not many tool calls.";
+
+/** Appended after the tool-priority note when the engine's catalog actually
+ *  declares pi's builtins directly (bridgeTools "all" on ACP). On ACP the
+ *  native tools run agy-side and a silent native command past the bridge's
+ *  5-minute stall guard is killed, so the note must move long commands onto
+ *  the bridge bash surface where polls keep the call alive. */
+export const ACP_TOOL_NOTE =
+	"[ACP note: the Pi Bridge tools (read, ls, grep, find, edit, write, bash) are in your tool list; call them directly. For anything that may run longer than a minute use the Pi Bridge bash tool, never native run_command or execute: a silent native command running longer than five minutes is killed and its result is lost. Bridge bash calls are safe over long waits: the bridge answers STILL RUNNING with a callId and polling delivers the result even after many minutes. Keep native commands for short tasks only.]";
+
 export function buildFullPrompt(
 	systemPrompt: string | undefined,
 	digest: string,
 	prompt: string,
+	options?: { codemodeOnly?: boolean; acpToolsDirect?: boolean; lean?: boolean; sysPromptUpdate?: boolean },
 ): string {
 	const parts: string[] = [];
 	if (systemPrompt) {
-		parts.push(`${SYSTEM_PROMPT_PREAMBLE}\n\n${systemPrompt}\n\n${TOOL_PRIORITY_NOTE}\n\n${SYSTEM_PROMPT_END}`);
+		const preamble = options?.sysPromptUpdate ? SYSTEM_PROMPT_UPDATE_PREAMBLE : SYSTEM_PROMPT_PREAMBLE;
+		const notes = toolNotes(options);
+		parts.push(
+			notes.length > 0
+				? `${preamble}\n\n${systemPrompt}\n\n${notes}\n\n${SYSTEM_PROMPT_END}`
+				: `${preamble}\n\n${systemPrompt}\n\n${SYSTEM_PROMPT_END}`,
+		);
 	}
 	if (digest) {
 		parts.push(`${DIGEST_PREAMBLE}\n\n${digest}`);
@@ -201,6 +364,18 @@ export function buildFullPrompt(
 		parts.push(prompt);
 	}
 	return parts.join("\n\n---\n\n");
+}
+
+/** Shared note composition for the system prompt block and the stream-json
+ *  staged agent file (which concatenates the notes without buildFullPrompt).
+ *  Lean sessions ship NO notes: every note asserts a typed per-tool surface
+ *  a lean agent never has; the staged lean agent body is the protocol. */
+function toolNotes(options?: { codemodeOnly?: boolean; acpToolsDirect?: boolean; lean?: boolean }): string {
+	if (options?.lean) return "";
+	const parts = [TOOL_PRIORITY_NOTE];
+	if (options?.acpToolsDirect) parts.push(ACP_TOOL_NOTE);
+	if (options?.codemodeOnly) parts.push(CODEMODE_NOTE);
+	return parts.join("\n\n");
 }
 
 /** Flatten any message content shape (string or content-block array) to text.
@@ -226,6 +401,39 @@ function stripCompactionWrapping(t: string): string {
 	return t.trim();
 }
 
+/** Per-part body caps so one oversized entry cannot starve the delta budget
+ *  (issue #25: a single >8KB tool result used to erase every earlier turn).
+ *  Head+tail keeps the result's opening and its final summary/error lines. */
+const TOOL_RESULT_HEAD = 800;
+const TOOL_RESULT_TAIL = 300;
+
+function capToolResultBody(t: string): string {
+	if (!t) return "(no text output)";
+	const overflow = t.length - TOOL_RESULT_HEAD - TOOL_RESULT_TAIL;
+	if (overflow <= 0) return t;
+	return `${t.slice(0, TOOL_RESULT_HEAD)}\n[${overflow} chars elided]\n${t.slice(-TOOL_RESULT_TAIL)}`;
+}
+
+const TOOL_CALL_ARGS_CAP = 200;
+
+function renderToolCalls(content: unknown): string {
+	if (!Array.isArray(content)) return "";
+	const lines: string[] = [];
+	for (const b of content) {
+		if (typeof b !== "object" || b === null || (b as { type?: string }).type !== "toolCall") continue;
+		const { name, arguments: args } = b as { name?: string; arguments?: unknown };
+		let argsText: string;
+		try {
+			argsText = JSON.stringify(args ?? {});
+		} catch {
+			argsText = "(unserializable args)";
+		}
+		if (argsText.length > TOOL_CALL_ARGS_CAP) argsText = `${argsText.slice(0, TOOL_CALL_ARGS_CAP)}…`;
+		lines.push(`[tool call: ${name ?? "?"}(${redactText(argsText)})]`);
+	}
+	return lines.join("\n");
+}
+
 export interface DigestOptions {
 	/** Provider id whose assistant turns are already in agy's own DB and so
 	 *  must be skipped to avoid double-counting. Default "antigravity". */
@@ -244,26 +452,48 @@ export interface DigestOptions {
 	 *  the front, so every compaction lands at the same index; content
 	 *  identity ships a NEW summary exactly once. */
 	seenSummaryId?: string;
+	/** Include the trailing message in the delta window instead of reserving
+	 *  it as the current user prompt. Used when resuming into a fresh
+	 *  post-compaction conversation whose transcript ends in a toolResult or
+	 *  assistant message. Default false. Ignored when `end` is set. */
+	includeLast?: boolean;
+	/** Exclusive window end. The trailing user run (issue #24) joins the
+	 *  prompt, so its members must not reappear as digest continuity
+	 *  context; the provider passes the run's start index here. Default:
+	 *  length-1 (reserve the last message as the prompt), or length when
+	 *  includeLast is set. */
+	end?: number;
 }
 
 /** Soft cap on the digest body when no tighter budget applies. */
 const DIGEST_MAX_CHARS = 8000;
 
+/** ACP digest cap: the embeddedContext transport carried a 120k-char probe
+ *  block with exact needle recall at both block extremities
+ *  (scripts/probe-acp-context.mjs, 2026-11-24), so 24k is transport-safe
+ *  and shrinks the newest-first partial-render hole. stream-json keeps
+ *  DIGEST_MAX_CHARS: its digest rides inline under the prompt byte cap. */
+const ACP_DIGEST_MAX_CHARS = DEFAULT_ACP_DIGEST_MAX_CHARS;
+
 /** stream-json single-prompt silent-drop cap (issue #2, probed 2026-09-30):
  *  the CLI drops any prompt past ~25KB with SUCCESS and an empty response,
  *  and the dropped turn leaves the conversation permanently unresponsive. */
-const STREAM_JSON_PROMPT_CAP = 25_000;
+export const STREAM_JSON_PROMPT_CAP = 25_000;
 /** Headroom under the cap for the staged-image note and prompt framing. */
-const STREAM_JSON_PROMPT_MARGIN = 4_096;
+export const STREAM_JSON_PROMPT_MARGIN = 4_096;
 
 /** Per-engine digest cap. ACP ships the digest as an embeddedContext
-	resource block: no prompt cap applies, so the default cap stands. On
-	stream-json the digest rides inline in the prompt, so it must fit under
+	resource block: no prompt cap applies, so the probe-raised cap stands.
+	On stream-json the digest rides inline in the prompt, so it must fit under
 	the silent-drop budget alongside the user's own prompt bytes. Returns
 	null when the budget is already exhausted (ship nothing rather than a
 	digest that would push the turn over the drop cap). */
-export function digestMaxCharsForEngine(engine: string, promptLength: number): number | null {
-	if (engine === "acp") return DIGEST_MAX_CHARS;
+export function digestMaxCharsForEngine(
+	engine: string,
+	promptLength: number,
+	acpMaxChars: number = ACP_DIGEST_MAX_CHARS,
+): number | null {
+	if (engine === "acp") return acpMaxChars;
 	const budget = STREAM_JSON_PROMPT_CAP - promptLength - STREAM_JSON_PROMPT_MARGIN;
 	return budget > 0 ? Math.min(DIGEST_MAX_CHARS, budget) : null;
 }
@@ -321,16 +551,36 @@ export function compactionFingerprint(m: Message): string {
  *  Fidelity note: other-provider assistant turns contribute only their text
  *  blocks; tool-call and thinking blocks are dropped. The intent (which tool)
  *  is lost, but their results still surface separately as toolResult messages. */
-export function buildContextDigest(
+export interface DigestResult {
+	/** Digest body, "" when nothing rendered. */
+	text: string;
+	/** First index of the delta window (after clamp adjustments). */
+	windowStart: number;
+	/** Exclusive window end (run extraction boundary). */
+	windowEnd: number;
+	/** Oldest message index whose content is actually in the digest.
+	 *  == windowStart when the whole window rendered; == windowEnd when
+	 *  nothing fit; in between when the budget cut old turns (the pi-lens
+	 *  watermark invariant: the record may only claim delivery of what
+	 *  rendered). */
+	deliveredFrom: number;
+}
+
+export function buildContextDigestResult(
 	messages: Message[],
 	watermark: number,
 	opts: DigestOptions = {},
-): string {
+): DigestResult {
 	const own = opts.ownProvider ?? "antigravity";
 	const maxChars = opts.maxChars ?? DIGEST_MAX_CHARS;
-	if (messages.length === 0) return "";
+	if (messages.length === 0) {
+		return { text: "", windowStart: 0, windowEnd: 0, deliveredFrom: 0 };
+	}
 
 	const deltaParts: string[] = [];
+	// Message index each delta part was rendered from: the budget cut has to
+	// report which messages actually shipped, not just how many parts.
+	const partIdx: number[] = [];
 
 	// 1. Compaction summary (never in agy's DB, so always high-value), but
 	//    only when THIS summary has not shipped in a previous digest.
@@ -356,24 +606,32 @@ export function buildContextDigest(
 	} else if (watermark > messages.length) {
 		start = 0;
 	}
-	const end = Math.max(0, messages.length - 1);
+	const end =
+		opts.end !== undefined
+			? opts.end
+			: opts.includeLast
+				? messages.length
+				: Math.max(0, messages.length - 1);
 	for (let i = start; i < end; i++) {
 		const m = messages[i];
 		if (m.role === "assistant") {
 			if (opts.bound !== false && m.provider === own) continue; // our own turn: already in agy's DB
-			const t = blocksToText(m.content).trim();
+			const t = [blocksToText(m.content).trim(), renderToolCalls(m.content)].filter(Boolean).join("\n");
 			if (!t) continue;
 			deltaParts.push(`[assistant turn from ${m.provider}]\n${t}`);
+			partIdx.push(i);
 		} else if (m.role === "user") {
 			const t = blocksToText(m.content);
 			if (t.includes(COMPACTION_MARKER)) continue; // delivered as the summary part
 			if (!t.trim()) continue;
 			deltaParts.push(`[earlier user message]\n${t}`);
+			partIdx.push(i);
 		} else if (m.role === "toolResult") {
 			const t = blocksToText(m.content).trim();
 			deltaParts.push(
-				`[tool result: ${m.toolName}${m.isError ? " (error)" : ""}]\n${t || "(no text output)"}`,
+				`[tool result: ${m.toolName}${m.isError ? " (error)" : ""}]\n${capToolResultBody(t)}`,
 			);
+			partIdx.push(i);
 		}
 	}
 
@@ -390,15 +648,18 @@ export function buildContextDigest(
 		summaryPart = `${summaryPart.slice(0, room)}\n${MARKER}`;
 	}
 	let delta = deltaParts.join(SEP);
+	let oldestKept = partIdx.length > 0 ? partIdx[0] : end;
 	if (maxChars > 0) {
 		const budget = Math.max(0, maxChars - (summaryPart ? summaryPart.length + SEP.length : 0));
 		if (delta.length > budget) {
 			const kept: string[] = [];
 			let used = 0;
+			oldestKept = end;
 			for (let i = deltaParts.length - 1; i >= 0; i--) {
 				const cost = deltaParts[i].length + (kept.length > 0 ? SEP.length : 0);
 				if (used + cost > budget) break;
 				kept.unshift(deltaParts[i]);
+				oldestKept = partIdx[i];
 				used += cost;
 			}
 			if (kept.length > 0) {
@@ -410,9 +671,18 @@ export function buildContextDigest(
 		}
 	}
 
-	return [summaryPart, delta]
+	const text = [summaryPart, delta]
 		.filter((s): s is string => typeof s === "string" && s.length > 0)
 		.join(SEP);
+	return { text, windowStart: start, windowEnd: end, deliveredFrom: text ? oldestKept : end };
+}
+
+export function buildContextDigest(
+	messages: Message[],
+	watermark: number,
+	opts: DigestOptions = {},
+): string {
+	return buildContextDigestResult(messages, watermark, opts).text;
 }
 
 /** Build a fresh AssistantMessage shell for this turn. Mutated as blocks
@@ -436,36 +706,35 @@ export function sessionKey(
 	options: SimpleStreamOptions | undefined,
 	cwd: string,
 	engine: "stream-json" | "acp",
+	lean = false,
 ): string {
 	const sid = (options as { sessionId?: string } | undefined)?.sessionId;
 	const base = sid && sid.length > 0 ? `sid:${sid}` : `cwd:${cwd}`;
 	// Engine-scoped keys (plan 9.4): one ACP turn must never touch the stream
 	// binding and vice versa. Un-suffixed keys = stream-json, byte-compatible with
-	// every store that predates the ACP engine.
-	return base + (engine === "acp" ? "@acp" : "");
+	// every store that predates the ACP engine. The lean marker scopes agent
+	// modes apart the same way: a lean flip restarts into a fresh conversation
+	// instead of resuming history recorded under the other agent file.
+	return base + (engine === "acp" ? "@acp" : "") + (lean ? "@lean" : "");
 }
 
-/** Clear the bound agy conversation for a single pi session after pi compacts
- *  its transcript. Only deletes this session's key (never other sessions).
- *  The next turn sees no binding, opens a fresh agy conversation with the
- *  system-prompt gate re-armed, and delivers pi's compaction summary via the
- *  G1 context digest. */
-export function unbindSessionForCompact(params: {
-	store: SessionStore;
-	sessionId: string | undefined;
-	cwd: string;
-	engine: "stream-json" | "acp";
-}): { key: string; unboundConversationId: string | null } {
-	const key = sessionKey(
-		params.sessionId ? { sessionId: params.sessionId } : undefined,
-		params.cwd,
-		params.engine,
-	);
-	const existing = params.store.get(key);
-	if (!existing) return { key, unboundConversationId: null };
-	params.store.delete(key);
+/** Rotate the bound agy conversation after pi compacts the session.
+ *  Deleting the binding forces the next turn onto a fresh agy conversation so
+ *  server-side context is freed alongside pi's transcript; recording the key
+ *  in `pendingCompactionHandoff` guarantees a one-shot compaction handoff even
+ *  when `config.digest` is disabled. Returns the rotated conversation id, or
+ *  null when the session had no binding. */
+export function rotateSessionOnCompaction(
+	store: SessionStore,
+	key: string,
+	pendingCompactionHandoff?: Set<string>,
+): string | null {
+	const existing = store.get(key);
+	if (!existing) return null;
+	store.delete(key);
 	stagedAgentByConversation.delete(existing.conversationId);
-	return { key, unboundConversationId: existing.conversationId };
+	pendingCompactionHandoff?.add(key);
+	return existing.conversationId;
 }
 
 /** Track which content block is currently open so we close-on-switch.
@@ -485,6 +754,9 @@ export interface NativeDisplayEvent {
 	 *  extension resolve the polled pi tool via the escalation registry. */
 	callId?: string;
 	path?: string;
+	/** Search target of a search-class native call (grep pattern, web
+	 *  query); read and command calls leave it undefined. */
+	query?: string;
 	command?: string;
 	output?: string;
 	diff?: string;
@@ -513,6 +785,8 @@ export interface StreamSimpleDeps {
 	 *  read decides (tests); production wiring always passes it so a
 	 *  mid-session config flip cannot move one side of a parked turn. */
 	engine?: "stream-json" | "acp";
+	/** Lean agent mode, latched at extension load (see DriverDeps). */
+	leanAgent?: boolean;
 	/** Output-only ACP tool events; persisted as TUI entries, never sent to
 	 *  Antigravity or dispatched through Pi's executable tools. */
 	onNativeEvent?: (event: NativeDisplayEvent) => void;
@@ -520,6 +794,26 @@ export interface StreamSimpleDeps {
 	onNativeBackground?: (info: { conversationId: string; turnStartMs: number }) => void;
 	/** Subagent roster (both engines); folded from every activity. */
 	roster?: SubagentRoster;
+	/** Why the approval gate this session requires is not staged, or
+	 *  undefined when it is staged or not required. A set reason refuses
+	 *  provider turns: an unstaged gate would let agy's native tools run
+	 *  without the pi-side approval the config asked for. */
+	gateUnavailable?: () => string | undefined;
+	/** Session keys rotated on `session_compact` awaiting a one-shot
+	 *  compaction handoff into a fresh agy conversation. */
+	pendingCompactionHandoff?: Set<string>;
+	/** Live pi-side tool visibility (extension wiring). Lets prompt text
+	 *  adapt to the catalog the engine actually got; omitted in tests,
+	 *  which reads as "the configured mode is authoritative". */
+	hasActiveTool?: (name: string) => boolean;
+	/** Per-provider handoff runtime: the mode each session key's last
+	 *  dispatched turn used (continuations must settle under the same
+	 *  contract as the parked turn) and consecutive warm-session rebuild
+	 *  counts for the churn gate. Created by createStreamSimple. */
+	handoffRuntime?: {
+		mode: Map<string, "digest" | "sync">;
+		rebuildStreak: Map<string, number>;
+	};
 	/** Daily file log sink (src/daily-log.ts). Records pre-dispatch turn
 	 *  errors that never create a driver turn (and so never reach onTurnEnd). */
 	log?: (event: string, data?: unknown, level?: "debug" | "info" | "warn" | "error") => void;
@@ -613,6 +907,9 @@ export interface PollView {
 	 *  markDelivered (the real poll path); poll() stays pure so internal
 	 *  peeks (escalatedNames) never mark. */
 	delivered?: boolean;
+	/** Still-running poll answers served to the model (the poll path only).
+	 *  The handoff in formatPollAnswer arms at POLL_HANDOFF_AFTER. */
+	pollAnswers?: number;
 	/** The agy conversation this call belongs to. Stamped at turn end so an
 	 *  unpolled result can be re-delivered to the right conversation
 	 *  (first-turn parks never reach the provider's store.set). */
@@ -623,6 +920,7 @@ export interface PollView {
  *  evict first (a running call is never evicted while a newer one is). */
 export class EscalationRegistry {
 	#calls = new Map<string, PollView>();
+	#waiters = new Map<string, Set<() => void>>();
 	#trim(): void {
 		// Soft cap: only settled entries evict. Evicting a RUNNING call would
 		// strand its result (settle becomes a no-op, poll reports unknown), so
@@ -648,6 +946,7 @@ export class EscalationRegistry {
 		e.isError = isError;
 		if (images.length > 0) e.images = images;
 		this.#trim();
+		this.#fireWaiters(callId);
 	}
 	settleFailed(callId: string, reason: string): void {
 		const e = this.#calls.get(callId);
@@ -655,6 +954,42 @@ export class EscalationRegistry {
 		e.state = "failed";
 		e.reason = reason;
 		this.#trim();
+		this.#fireWaiters(callId);
+	}
+
+	#fireWaiters(callId: string): void {
+		const waiters = this.#waiters.get(callId);
+		if (!waiters) return;
+		this.#waiters.delete(callId);
+		for (const wake of waiters) wake();
+	}
+
+	/** Resolve when the call settles, the window elapses, or signal aborts.
+	 *  Turn end and shutdown do not settle escalated entries (failAll spares
+	 *  them), so the abort listener and the window are the wake-up paths for
+	 *  abandoned polls. The caller re-reads through poll(), which stays the
+	 *  single pure read path. */
+	waitForSettle(callId: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+		const entry = this.#calls.get(callId);
+		if (!entry || entry.state !== "running" || signal?.aborted) return Promise.resolve();
+		return new Promise<void>((resolve) => {
+			let done = false;
+			const waiters = this.#waiters.get(callId) ?? new Set<() => void>();
+			this.#waiters.set(callId, waiters);
+			const finish = () => {
+				if (done) return;
+				done = true;
+				clearTimeout(timer);
+				waiters.delete(finish);
+				if (waiters.size === 0 && this.#waiters.get(callId) === waiters) this.#waiters.delete(callId);
+				if (signal) signal.removeEventListener("abort", finish);
+				resolve();
+			};
+			waiters.add(finish);
+			const timer = setTimeout(finish, timeoutMs);
+			timer.unref?.();
+			if (signal) signal.addEventListener("abort", finish, { once: true });
+		});
 	}
 	poll(callId: string): PollView | undefined {
 		const e = this.#calls.get(callId);
@@ -669,6 +1004,16 @@ export class EscalationRegistry {
 		if (!e || e.state === "running") return false;
 		e.delivered = true;
 		return true;
+	}
+
+	/** Count a STILL RUNNING answer served to the model (the poll path only).
+	 *  formatPollAnswer turns the count into a turn-end handoff at
+	 *  POLL_HANDOFF_AFTER; the settled result then reaches the model through
+	 *  the strand sweep instead of further polls. */
+	noteStillRunningPoll(callId: string): void {
+		const e = this.#calls.get(callId);
+		if (!e || e.state !== "running") return;
+		e.pollAnswers = (e.pollAnswers ?? 0) + 1;
 	}
 
 	/** Single-use claim of a done-but-undelivered result: returns the view
@@ -726,13 +1071,53 @@ export function formatEscalatedAck(e: BridgeEscalation): BridgeCallResultShape {
 				type: "text",
 				text: [
 					`STILL RUNNING: the pi tool "${e.name}" has not finished yet.`,
-					`Call ${POLL_TOOL_NAME} with callId "${e.callId}" to get the result. Poll again if it still reports running; you may do other work between polls.`,
-					"Do NOT end your turn while this call is unresolved: keep polling until it reports done or failed. Ending the turn strands the result.",
+					`Call ${POLL_TOOL_NAME} with callId "${e.callId}" to get the result. Call it again immediately after each answer: each poll now blocks up to 110 seconds and returns the moment the call settles. Do other work between polls only when that work is genuinely useful.`,
+					"Keep polling until the call reports done or failed. If a poll answer tells you to stop polling and end your turn, obey it: the bridge delivers the result as your next message in this conversation. Ending the turn on your own initiative, without that instruction, strands the result.",
 				].join("\n"),
 			},
 		],
 		isError: false,
 	};
+}
+
+/** Long-waiting bridge_poll_result (issue #29): a running call holds the
+ *  request up to POLL_WAIT_MS for an instant settle, because every early
+ *  STILL RUNNING costs agy a full LLM turn (quota + context). Settle wakes
+ *  the waiter immediately, so the window only bounds still-running holds;
+ *  110s stays under agy's ~180s request deadline with the 120s delegation
+ *  hold as production precedent, and a poll killed by that deadline is
+ *  harmless (abort skips the delivered mark). Turn end and shutdown do not
+ *  settle escalated entries (failAll spares them), so the abort and the
+ *  window are the wake-up paths for abandoned polls. An abort skips
+ *  markDelivered: marking a result the client never received would strand
+ *  it away from the redelivery paths. Accepted gap (unchanged): the mark
+ *  fires when the poll ANSWERS, not when the HTTP response lands. */
+export const POLL_WAIT_MS = 110_000;
+
+/** Still-running poll answers served before the poll answer switches to the
+ *  turn-end handoff. Every poll answer costs agy a full inference, so a
+ *  30-minute human-gated park costs roughly this constant plus the ack
+ *  instead of one call per minute; the settled result then reaches the
+ *  model through the dead-turn strand sweep (claimAllUndelivered is
+ *  registry-wide, so sibling parks ride the same handoff). */
+export const POLL_HANDOFF_AFTER = 3;
+
+export async function answerPoll(
+	roundTrips: Pick<ToolRoundTrips, "poll" | "markDelivered" | "waitForSettle" | "noteStillRunningPoll">,
+	callId: string,
+	signal: AbortSignal,
+	log?: (event: string, data?: unknown) => void,
+): Promise<BridgeCallResultShape> {
+	if (roundTrips.poll(callId)?.state === "running") {
+		await roundTrips.waitForSettle(callId, POLL_WAIT_MS, signal);
+	}
+	const view = roundTrips.poll(callId);
+	if (view && view.state === "running" && !signal.aborted) {
+		if ((view.pollAnswers ?? 0) >= POLL_HANDOFF_AFTER) log?.("poll-handoff", { callId, name: view.name });
+		roundTrips.noteStillRunningPoll(callId);
+	}
+	if (view && view.state !== "running" && !signal.aborted) roundTrips.markDelivered(callId);
+	return formatPollAnswer(callId, view);
 }
 
 export function formatPollAnswer(callId: string, view: PollView | undefined): BridgeCallResultShape {
@@ -748,8 +1133,16 @@ export function formatPollAnswer(callId: string, view: PollView | undefined): Br
 		};
 	}
 	if (view.state === "running") {
+		const handoff = (view.pollAnswers ?? 0) >= POLL_HANDOFF_AFTER;
 		return {
-			content: [{ type: "text", text: `STILL RUNNING: "${view.name}" (callId ${callId}) has not finished. Poll again later.` }],
+			content: [
+				{
+					type: "text",
+					text: handoff
+						? `STILL RUNNING: "${view.name}" (callId ${callId}) is taking long. Stop polling: end your turn now, and the bridge will deliver the result as your next message in this conversation. Do not call ${POLL_TOOL_NAME} again for this callId.`
+						: `STILL RUNNING: "${view.name}" (callId ${callId}) has not finished. Call ${POLL_TOOL_NAME} again now: it blocks up to 110 seconds and returns the moment the call settles.`,
+				},
+			],
 			isError: false,
 		};
 	}
@@ -846,6 +1239,15 @@ export class ToolRoundTrips {
 		return [...this.#pending.keys()];
 	}
 
+	/** True while the call holds an unescalated bridge park: its HTTP response
+	 *  is still open and can carry extra content blocks (steering carrier).
+	 *  Escalated entries answered with a poll handle long ago; "rt" and
+	 *  "approval" entries have no model-facing response body at all. */
+	canCarry(toolCallId: string): boolean {
+		const entry = this.#pending.get(toolCallId);
+		return entry?.kind === "bridge" && entry.escalated !== true;
+	}
+
 	/** Call ids whose park already failed (tombstones). */
 	get deadIds(): string[] {
 		return [...this.#dead.keys()];
@@ -871,10 +1273,21 @@ export class ToolRoundTrips {
 		return this.#escalations.markDelivered(callId);
 	}
 
+	waitForSettle(callId: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+		return this.#escalations.waitForSettle(callId, timeoutMs, signal);
+	}
+
 	/** Single-use claim of a settled-but-undelivered escalated result (the
 	 *  model ended its turn instead of polling). */
 	claimUndelivered(callId: string): (PollView & { callId: string }) | undefined {
 		return this.#escalations.claimUndelivered(callId);
+	}
+
+	/** Count a STILL RUNNING answer served to the model (the poll path only);
+	 *  formatPollAnswer turns the count into a turn-end handoff at
+	 *  POLL_HANDOFF_AFTER. */
+	noteStillRunningPoll(callId: string): void {
+		return this.#escalations.noteStillRunningPoll(callId);
 	}
 
 	/** Registry-wide sweep for done-but-undelivered results: a toolResult is
@@ -1080,6 +1493,7 @@ export class ToolRoundTrips {
 		text: string,
 		isError: boolean,
 		images: Array<{ data: string; mimeType: string }> = [],
+		steer?: { text: string; images: Array<{ data: string; mimeType: string }> },
 	): boolean {
 		const entry = this.#pending.get(toolCallId);
 		if (!entry) return false;
@@ -1129,6 +1543,8 @@ export class ToolRoundTrips {
 				content: [
 					...images.map((i) => ({ type: "image", data: i.data, mimeType: i.mimeType })),
 					{ type: "text", text },
+					...(steer ? steer.images.map((i) => ({ type: "image", data: i.data, mimeType: i.mimeType })) : []),
+					...(steer ? [{ type: "text", text: buildSteerCarryText(steer.text) }] : []),
 				],
 				isError,
 			});
@@ -1190,6 +1606,66 @@ export interface LateToolResult {
 	images?: Array<{ data: string; mimeType: string }>;
 }
 
+export interface SteeredUserMessage {
+	/** Transcript index of the message; the watermark hold on a failed
+	 *  delivery claims up to this index. */
+	index: number;
+	text: string;
+	images: Array<{ data: string; mimeType: string }>;
+}
+
+/** User messages pi delivered into the context after the steering floor: pi's
+ *  steering poll runs right after tool results, so a message typed while agy
+ *  was parked joins the transcript but the continuation pass re-attaches to
+ *  the parked turn and sends no new user event (Baluard 2026-11-25: the
+ *  message sat in the transcript, agy never saw it, and pi's drained queue
+ *  never re-triggered - the turn just ended). The floor is the session's
+ *  steering cursor (dispatch length + delivered-through); without one (pi
+ *  restart mid-turn) it falls back to the first still-pending toolResult's
+ *  index, whose everything-before belongs to the parked turn's dispatched
+ *  prompt. Backlog shapes (compaction/branch/bash runs) never count as
+ *  steering. Pure; exported for tests. */
+export function collectSteeredUserMessages(messages: Message[], pendingIds: readonly string[], floor?: number): SteeredUserMessage[] {
+	if (pendingIds.length === 0) return [];
+	let start: number;
+	if (floor !== undefined) {
+		start = floor;
+	} else {
+		const pending = new Set(pendingIds);
+		let anchor = -1;
+		for (let i = 0; i < messages.length; i++) {
+			const m = messages[i];
+			if (m.role !== "toolResult") continue;
+			const id = (m as { toolCallId?: string }).toolCallId;
+			if (id && pending.has(id)) {
+				anchor = i;
+				break;
+			}
+		}
+		if (anchor < 0) return [];
+		start = anchor + 1;
+	}
+	const out: SteeredUserMessage[] = [];
+	for (let i = start; i < messages.length; i++) {
+		const m = messages[i];
+		if (m.role !== "user") continue;
+		if (isBacklogUserShape(blocksToText(m.content))) continue;
+		const parts = lastMessageParts(m);
+		if (!parts.text && parts.images.length === 0) continue;
+		out.push({ index: i, text: parts.text ?? "", images: parts.images });
+	}
+	return out;
+}
+
+/** Frame a steer carried inside a tool result so agy reads it as the user's
+ *  mid-turn message, not as tool output: it supersedes the pre-park plan.
+ *  Image-only steers get the variant so the block never dangles empty. */
+export function buildSteerCarryText(text: string): string {
+	return text
+		? `[pi] The user sent this message while the tool ran; it supersedes the current plan. Answer it first:\n${text}`
+		: "[pi] The user sent an image while this tool ran; it supersedes the current plan.";
+}
+
 /** Frame late tool results so agy treats them as the results its bridge calls
  *  never received: a park whose round-trip died while the pi tool ran, or an
  *  escalated result the model never polled. The reason carries the framing. */
@@ -1220,8 +1696,23 @@ export interface DriverDeps {
 	onNativeBackground?: (info: { conversationId: string; turnStartMs: number }) => void;
 	/** Subagent roster fold target (both engines; best-effort telemetry). */
 	roster?: SubagentRoster;
+	/** Session keys rotated on `session_compact` awaiting a one-shot
+	 *  compaction handoff into a fresh agy conversation. */
+	pendingCompactionHandoff?: Set<string>;
 	/** Active engine (config), for engine-scoped session keys. */
 	engine: "stream-json" | "acp";
+	/** Lean agent mode, LATCHED at provider construction: the spawned process
+	 *  only sees the flag at spawn, so notes/catalog/session keys must follow
+	 *  the latched value, not a live config read (a mid-session flip is
+	 *  restart-applies). */
+	leanAgent?: boolean;
+	/** Live pi-side tool visibility (see StreamSimpleDeps). */
+	hasActiveTool?: (name: string) => boolean;
+	/** Per-provider handoff runtime (see StreamSimpleDeps). */
+	handoffRuntime?: {
+		mode: Map<string, "digest" | "sync">;
+		rebuildStreak: Map<string, number>;
+	};
 	/** Daily file log sink for pre-dispatch errors (see StreamSimpleDeps). */
 	log?: (event: string, data?: unknown, level?: "debug" | "info" | "warn" | "error") => void;
 }
@@ -1270,11 +1761,14 @@ function emitToolUse(
 	stream.end();
 }
 
-/** ACP edit-class tool names that carry a file-path arg and land the file on
- *  disk (observed live: edit_file, create_file, write_file on agy 1.5.11).
- *  Read/execute tools also match the arg-shape heuristic but produce no diff
- *  (unchanged content), so the gate avoids mislabeling them as edits. */
-const ACP_EDIT_TOOLS = new Set(["edit_file", "create_file", "write_to_file", "write_file"]);
+/** ACP tool names that carry a file-path arg and land the file on disk.
+ *  Shared with the compaction fileOps classification (native-fileops.ts),
+ *  so the diff gate and the <modified-files> list agree on what an edit is. */
+const ACP_EDIT_TOOLS = ACP_MUTATING_TOOLS;
+
+/** agy ACP tools that read a file's content; the only native calls whose
+ *  path belongs in the compaction read list (#32). */
+const ACP_READ_TOOLS = new Set(["read_file", "view_file"]);
 
 export function consumeActivity(
 	stream: AssistantMessageEventStream,
@@ -1319,12 +1813,21 @@ function callIdArg(args: Record<string, unknown>): string | undefined {
 	return typeof v === "string" && v.length > 0 ? v : undefined;
 }
 
-/** File-path argument of an ACP edit tool (observed: `file_path`); other
- *  tool kinds (execute, read) don't carry one. Returns undefined for
- *  non-edit tools. */
-function acpEditFileArg(args: Record<string, unknown>): string | undefined {
+/** File-path argument of an ACP tool call (observed: `file_path` on edits,
+ *  `AbsolutePath` on view_file). Returns undefined when no path-like arg
+ *  exists. */
+function acpFileArg(args: Record<string, unknown>): string | undefined {
 	for (const [k, v] of Object.entries(args)) {
 		if (typeof v === "string" && v.trim() && /file|path/i.test(k)) return v;
+	}
+	return undefined;
+}
+
+/** Search-target argument of an ACP search call (observed: grep_search's
+ *  `pattern`, search-family `query`). Returns undefined for other calls. */
+function acpQueryArg(args: Record<string, unknown>): string | undefined {
+	for (const [k, v] of Object.entries(args)) {
+		if (typeof v === "string" && v.trim() && /query|pattern/i.test(k)) return v;
 	}
 	return undefined;
 }
@@ -1339,7 +1842,7 @@ function acpEditFileArg(args: Record<string, unknown>): string | undefined {
 			//      output the stream-json engine produces, one readFileSync.
 			if (feats.engine === "acp") {
 				const d = activity.diff;
-				const editFile = ACP_EDIT_TOOLS.has(activity.name) ? acpEditFileArg(activity.args) : undefined;
+				const editFile = ACP_EDIT_TOOLS.has(activity.name) ? acpFileArg(activity.args) : undefined;
 				const file = d?.path ?? (editFile ? (path.isAbsolute(editFile) ? editFile : path.resolve(cwd, editFile)) : undefined);
 				let diffText = d ? formatInlineDiff(d.oldText ?? "", d.newText) : undefined;
 				if (!d && file) {
@@ -1352,10 +1855,18 @@ function acpEditFileArg(args: Record<string, unknown>): string | undefined {
 					diffText = diffCtx.diffEdit(file, disk).text;
 				}
 				const command = ["CommandLine", "command_line", "command"].map((k) => activity.args[k]).find((v): v is string => typeof v === "string" && v.length > 0);
+				// Read/search calls carry no diff; capture their target so the
+				// entry keeps the path/query and the compaction fileOps (#32)
+				// can list what agy read. Allowlist beats arg shape: a rename
+				// degrades to no capture, while shape-matching would list
+				// directories and command working dirs as read files.
+				const query = !d && !editFile && !command ? acpQueryArg(activity.args) : undefined;
+				const readArg = !d && !editFile && !command && !query && ACP_READ_TOOLS.has(activity.name) ? acpFileArg(activity.args) : undefined;
+				const readPath = readArg ? (path.isAbsolute(readArg) ? readArg : path.resolve(cwd, readArg)) : undefined;
 				let displayed = false;
 				try {
 					if (feats.onNativeEvent) {
-						feats.onNativeEvent({ name: activity.name, mcpServer: activity.mcpServer, status: "completed", path: file, command, output: activity.output, diff: diffText, callId: callIdArg(activity.args) });
+						feats.onNativeEvent({ name: activity.name, mcpServer: activity.mcpServer, status: "completed", path: file ?? readPath, query, command, output: activity.output, diff: diffText, callId: callIdArg(activity.args) });
 						displayed = true;
 					}
 				} catch { /* A stale renderer must never fail the model turn. */ }
@@ -1453,9 +1964,21 @@ async function runTurnDriver(
 	const blocks: BlockState = { partial, textIdx: null, thinkingIdx: null, started: false };
 
 	const cwd = (options as { cwd?: string } | undefined)?.cwd ?? process.cwd();
-	const key = sessionKey(options, cwd, deps.engine);
-	const existing = store.get(key);
+	const key = sessionKey(options, cwd, deps.engine, deps.leanAgent === true);
+	// Ephemeral helper calls (pi compaction / branch summarization set
+	// cacheRetention: "none"; cache warming / replay callers set
+	// disableContinuation: true) must run in a fresh, isolated agy
+	// conversation: never reuse or mutate the live session's SessionStore
+	// binding, never claim dead/stranded tool results, and never arm
+	// background watchers for throwaway turns.
+	const ephemeral = options?.cacheRetention === "none" || options?.disableContinuation === true;
+	const existing = ephemeral ? null : store.get(key);
+	const compactionHandoff =
+		!ephemeral && !existing?.conversationId && Boolean(deps.pendingCompactionHandoff?.has(key));
 	const messageCount = context.messages.length;
+	// Re-read for the LATE-delivery path below: the fresh-pass `config` above
+	// may predate a steer that landed mid-turn, and the late run wants the
+	// then-current mode/timeout values.
 	const config = loadConfig();
 	// Settle bookkeeping shared by both store.set paths: the boundary
 	// fingerprint validates next turn's delta window, and the compaction
@@ -1464,12 +1987,41 @@ async function runTurnDriver(
 	// Summary id carried forward from the record; the gate below overwrites it
 	// only when a digest actually ships, so skipped turns never lose it.
 	let settleSummaryId = existing?.digestSummaryId;
+	// Settle writes (both store.set paths) use these: they default to normal
+	// advance semantics and the digest build overrides them when a wanted
+	// digest failed to ship (see the delivery invariant at the build site).
+	let nextCount = messageCount;
+	let nextBoundary: string | undefined = settleBoundary;
 
 	// Continuation: resolve parked round-trips from pi's toolResult messages,
 	// then re-attach to the still-running agy turn. No new user event is sent:
 	// agy receives the result via the bridge's MCP HTTP response.
-	const results = collectToolResults(context.messages, deps.roundTrips.pendingIds);
+	// Ephemeral passes (summaries, cache warming) and handoff passes with no
+	// live turn to reattach to never continue (#33): a stale pending
+	// toolResult would let a throwaway caller consume the live turn, or let
+	// the digest dispatch settle quietly over a stale escalated ack instead
+	// of shipping the handoff.
+	const collectibleIds = ephemeral || (compactionHandoff && !deps.driver.activeHandle)
+		? []
+		: deps.roundTrips.pendingIds;
+	const results = collectToolResults(context.messages, collectibleIds);
 	const isContinuation = results.length > 0;
+	// Scanned before the resolve loop: the pending set must still contain the
+	// parks being resolved. The steering floor is the session's dispatch
+	// cursor when one exists (dispatch length + delivered-through), else the
+	// first-pending-toolResult anchor fallback.
+	const steerCursor = steerCursors.get(key);
+	let steered = ephemeral
+		? []
+		: collectSteeredUserMessages(
+				context.messages,
+				deps.roundTrips.pendingIds,
+				steerCursor ? Math.max(steerCursor.dispatchedAt, steerCursor.deliveredThrough) : undefined,
+		  );
+	// Set when a steer ships inside the dead-turn dispatch's prompt (its own
+	// trailing run, or joined with late strands): the post-outcome sweep must
+	// stay off (and its stranded-claim re-sweep with it).
+	let steerLedFresh = false;
 	// Escalated calls answer through bridge_poll_result, not through an agy
 	// turn waiting on the park, so note them before resolving.
 	const escalatedNames = results
@@ -1482,8 +2034,55 @@ async function runTurnDriver(
 	// text-only: image blocks ride driver.run images instead, so both
 	// engines deliver them (ACP native prompt blocks; stream-json staged
 	// files).
-	for (const r of results)
-		deps.roundTrips.resolve(r.toolCallId, r.text, r.isError, r.images);
+	// Steering carrier (issue #38): on ACP a steer that landed while a bridge
+	// park was pending rides that call's still-open HTTP response as extra
+	// content blocks, so the model sees it at its next inference instead of
+	// after the whole turn ends. The last carriable result of the batch
+	// carries; escalated entries settled through the poll registry and dead
+	// turns have no socket to carry on. Needs the record's bound conversation:
+	// on a post-carry failure the held watermark re-offers the steer through
+	// the digest instead of losing it. stream-json keeps late-only delivery.
+	// The carry counts as delivered when the HTTP response is written; a
+	// socket dying right after is not detectable here, and pi's retry-resume
+	// path skips the digest - a steer agy never absorbed is lost in that one
+	// narrow tail. Accepted: verifying absorption would need a protocol
+	// round-trip the bridge does not have.
+	const engine = deps.engine ?? config.engine;
+	const steerText = steered.map((s) => s.text).filter(Boolean).join("\n\n");
+	const steerImages = steered.flatMap((s) => s.images);
+	const willCarrySteer =
+		!ephemeral &&
+		isContinuation &&
+		steered.length > 0 &&
+		engine === "acp" &&
+		Boolean(existing?.conversationId) &&
+		context.messages[context.messages.length - 1]?.role === "user" &&
+		// reentry(), not activeHandle: it is the exact live-turn signal the
+		// continuation branch consults below, so the carry can never ride a
+		// socket the branch is about to declare dead.
+		deps.driver.reentry() !== null;
+	const carrierId = willCarrySteer
+		? [...results].reverse().find((r) => deps.roundTrips.canCarry(r.toolCallId))?.toolCallId
+		: undefined;
+	let steerCarried = false;
+	for (const r of results) {
+		const settled = deps.roundTrips.resolve(
+			r.toolCallId,
+			r.text,
+			r.isError,
+			r.images,
+			r.toolCallId === carrierId ? { text: steerText, images: steerImages } : undefined,
+		);
+		if (r.toolCallId === carrierId) steerCarried = settled;
+	}
+	if (steerCarried) {
+		// Same accounting as an accepted late run: the cursor must claim the
+		// steer or the next park of the chain would carry it again.
+		const cursor = steerCursors.get(key);
+		if (cursor) cursor.deliveredThrough = steered[steered.length - 1].index + 1;
+		deps.log?.("steer-carried", { callId: carrierId, count: steered.length }, "info");
+		steered = [];
+	}
 
 	// Late delivery: a toolResult whose park already failed (the abort/timeout
 	// path failed the park while the pi tool kept running). The work is done,
@@ -1495,7 +2094,7 @@ async function runTurnDriver(
 	// nor start a new prompt. Leave the tombstone for the next fresh pass
 	// instead of consuming it blind.
 	const late: LateToolResult[] = [];
-	if (!isContinuation) {
+	if (!ephemeral && !isContinuation) {
 		for (const r of collectToolResults(context.messages, deps.roundTrips.deadIds)) {
 			const dead = deps.roundTrips.consumeDead(r.toolCallId);
 			if (dead)
@@ -1510,7 +2109,7 @@ async function runTurnDriver(
 		if (late.length > 0) {
 			deps.log?.("late-result", { tools: late.map((l) => l.name), freshConversation: !existing?.conversationId }, "info");
 		}
-	} else if (deps.roundTrips.deadIds.length > 0) {
+	} else if (!ephemeral && deps.roundTrips.deadIds.length > 0) {
 		deps.log?.("late-result-deferred", { count: deps.roundTrips.deadIds.length }, "info");
 	}
 
@@ -1522,6 +2121,11 @@ async function runTurnDriver(
 	// that survives its first pass is only findable here. Claims are
 	// single-use; entries stay pollable for a late model poll.
 	let redeliveryConversation: string | undefined;
+	// A strand redelivery into a conversation other than the current binding
+	// is a side trip: the answer belongs where the question was asked. The
+	// settle must keep the fresh record - the recreate check below must not
+	// read this as a mid-turn conversation recreation (#33).
+	let redeliverySideTrip = false;
 	const collectStranded = (): LateToolResult[] =>
 		deps.roundTrips.claimAllUndelivered().map((view) => {
 			redeliveryConversation ??= view.conversationId;
@@ -1529,12 +2133,20 @@ async function runTurnDriver(
 			return {
 				callId: view.callId,
 				name: view.name,
-				reason: "you never received this result: you ended your turn without calling bridge_poll_result",
+				reason: "the call settled after your turn ended; the result is delivered here so the work is not lost",
 				text: view.text ?? "(no output)",
 				isError: view.isError ?? false,
 				images: view.images,
 			};
 		});
+	// A rotation that lands mid-turn must win over any bind of a PRE-ROTATION
+	// conversation: continuations and strand redeliveries both target the old
+	// conversation id, so binding their outcomes would restore the
+	// rotated-away binding and swallow the handoff. Evaluated at bind time:
+	// the latch may arm after turn start.
+	const rotationGuardArmed = (): boolean =>
+		(isContinuation || redeliveryConversation !== undefined) &&
+		deps.pendingCompactionHandoff?.has(key) === true;
 	/** Stream-json has no image channel in the turn input: stage the blocks
 	 *  to temp files and let the note point the model at the bridge read
 	 *  tool, whose result images the CLI delivers (probe 2026-09-07). ACP
@@ -1557,6 +2169,63 @@ async function runTurnDriver(
 	const effort = entry?.efforts?.length ? toAgyEffort(options?.reasoning, entry.efforts) : undefined;
 
 	let handle: TurnHandle | undefined;
+	// True when THIS pass dispatched a fresh driver.run on the digest flow
+	// (the sync dispatch and live re-attaches leave it false): it keys the
+	// settle contract below so a digest redelivery over a sync-latched
+	// session settles digest-shaped.
+	let digestDispatched = false;
+	// The codemode note ships only when the engine's catalog actually has
+	// the tool: pi registers codemode inactive by default, and the note
+	// would otherwise point at scripts the engine cannot call. No probe
+	// dep (tests) reads as "the configured mode is authoritative".
+	let codemodeNote = false;
+	if (config.bridgeTools === "codemode") {
+		// A stale pi handle throws on getActiveTools after /reload or a
+		// session replacement; fall back to the configured value rather
+		// than killing the turn from the prompt-builder path.
+		try {
+			codemodeNote = deps.hasActiveTool?.("codemode") ?? true;
+		} catch {
+			codemodeNote = true;
+		}
+	}
+	// The ACP note ships only when the engine's catalog actually declares
+	// pi's builtins: bridgeTools "all" on ACP AND bash in pi's active set
+	// (pi can start with a narrowed toolset; a hidden bash is a deliberate
+	// session-local override and keeps the note). Without the probe the note
+	// would point at tools agy cannot call and forbid its only working ones.
+	// Same staleness window as codemodeNote: a /agy bridge flip re-reads on
+	// the next conversation, the held one keeps its note until then.
+	let acpBashActive = true;
+	try {
+		acpBashActive = deps.hasActiveTool?.("bash") ?? true;
+	} catch {
+		acpBashActive = true;
+	}
+	const acpToolsDirect = deps.engine === "acp" && config.bridgeTools === "all" && acpBashActive;
+	// Lean agent mode: notes suppressed (see toolNotes); latched at factory
+	// time because the spawned process only saw the flag at spawn.
+	const lean = deps.leanAgent === true;
+	// The sync orchestrator for THIS pass when the sync gate dispatched; the
+	// settle (and the park persist) sit outside the fresh-pass block, so the
+	// binding is function-level (the round-1 settle scope trap).
+	let syncTurn: AcpHistorySync | undefined;
+	// The mid-session system-prompt decision for THIS dispatching pass (issue
+	// #45). Set by the sync gate or the digest gate below; read by the settle
+	// and park writes, which claim hash+count only on delivery proof.
+	let sysPlan: SysPromptPlan | undefined;
+	// Record fields for the settle/park writes: plan claims on delivery proof,
+	// otherwise preserve whatever the record holds (store.set replaces the
+	// whole record - dropping the fields would silently reset the baseline
+	// and the update count on turns that never read them, e.g. continuations).
+	const sysRecordFields = (delivered: boolean): Pick<AgySession, "systemPromptHash" | "systemPromptUpdates"> => {
+		const hash = delivered && sysPlan?.claimHash !== undefined ? sysPlan.claimHash : existing?.systemPromptHash;
+		const updates = delivered && sysPlan?.claimUpdates !== undefined ? sysPlan.claimUpdates : existing?.systemPromptUpdates;
+		return {
+			...(hash !== undefined ? { systemPromptHash: hash } : {}),
+			...(updates !== undefined ? { systemPromptUpdates: updates } : {}),
+		};
+	};
 	// Name of the carrier agent staged for THIS turn's fresh conversation, if
 	// any. Recorded into stagedAgentByConversation once the outcome binds the
 	// conversation id, so later gate-closed turns pass the same agent.
@@ -1567,8 +2236,14 @@ async function runTurnDriver(
 	} else {
 		// Dead turn: claim NOW (single-use). A live turn claims after outcome
 		// instead — claiming here would eat the post-outcome recovery.
-		late.push(...collectStranded());
-		if (isContinuation && late.length === 0) {
+		if (!ephemeral) late.push(...collectStranded());
+		redeliverySideTrip = redeliveryConversation !== undefined && redeliveryConversation !== existing?.conversationId;
+		// A steer with a bound conversation leads the fresh dispatch instead of
+		// stopping quietly: the trailing user run becomes the prompt, so the
+		// message is answered rather than dropped or left to the digest window.
+		// The sweep below must not re-deliver what that dispatch just shipped.
+		const steerCanLead = steered.length > 0 && Boolean(existing?.conversationId);
+		if (isContinuation && late.length === 0 && !steerCanLead) {
 			if (escalatedNames.length === 0) {
 				deps.log?.("turn-error", { reason: "tool-result-no-active-turn" }, "warn");
 				finalize(stream, blocks, "error", "tool result arrived but no antigravity turn is running");
@@ -1592,8 +2267,43 @@ async function runTurnDriver(
 			return;
 		}
 		// Fresh pass, or a stranded escalated result being re-delivered.
-		const userPrompt = extractUserPrompt(context);
-		const images = extractImages(context);
+		// Watermark first: the trailing user run is left-bounded by it, so
+		// failed-turn backlog never joins the prompt (issue #24 / issue #1).
+		const rawWatermark = existing?.lastMessageCount ?? 0;
+		// Boundary fingerprint check (see boundaryFingerprint): a transcript
+		// mutated under the stored count (/tree, /fork, context-hook rewrites)
+		// resets the delta to the full digest instead of a silently wrong one.
+		// Records written before the fingerprint existed (digestBoundary unset)
+		// trust the count: the old code advanced it the same way, so reseting
+		// would dump a one-time full delta of history agy already holds.
+		const storedBoundary = existing?.digestBoundary;
+		const boundaryTrusted =
+			rawWatermark === 0 ||
+			storedBoundary === undefined ||
+			storedBoundary === boundaryFingerprint(context.messages[rawWatermark - 1]);
+		const watermark = rawWatermark > 0 && boundaryTrusted ? rawWatermark : 0;
+		const run = extractTrailingUserRun(context.messages, watermark, boundaryTrusted);
+		const userPrompt = run.prompt;
+		const images = run.images;
+		// Set only when the steer actually ships inside THIS dispatch: a
+		// trailing user run carries it (own prompt or images, or joined with
+		// late strands by the late-delivery framing). Image-only runs ship with
+		// prompt null, so the run counts by images too. Every collected steer
+		// must sit inside the run - a steer stranded before runStart (watermark
+		// trim, untrusted-boundary fallback) would be lost when the settle
+		// advances the watermark past it, so the sweep stays its deliverer and
+		// the in-run steer duplicates instead (one duplicate beats a loss).
+		// Gating on the run, not on late.length, keeps the sweep off when
+		// stranded results ship beside the steer, and keeps it on for
+		// late-only synthetic dispatches where the sweep is the steer's only
+		// delivery window.
+		if (
+			isContinuation &&
+			steerCanLead &&
+			(run.prompt !== null || run.images.length > 0) &&
+			steered[0].index >= run.runStart
+		)
+			steerLedFresh = true;
 		// Resume pass (issue #8): pi's retry dropped the failed attempt from the
 		// projected context, so the transcript ends in a toolResult or assistant
 		// message and there is no user prompt, no pending park, and nothing
@@ -1605,14 +2315,29 @@ async function runTurnDriver(
 		// transcript (lastRole undefined) and a user tail both keep their
 		// existing behavior.
 		const lastRole = context.messages[context.messages.length - 1]?.role;
+		const hasCompactionSummary = findLastCompactionIdx(context.messages) >= 0;
 		const resume =
 			!userPrompt &&
 			images.length === 0 &&
 			late.length === 0 &&
 			Boolean(existing?.conversationId) &&
 			(lastRole === "toolResult" || lastRole === "assistant");
-		const prompt = resume ? RESUME_PROMPT : userPrompt;
+		// Post-compaction mid-tool-loop resume: session_compact rotated the old
+		// agy conversation (so existing is null), and pi's compacted transcript
+		// ends in a toolResult or assistant message. Seed a fresh agy
+		// conversation with the compaction summary + trailing messages instead
+		// of failing with the unretryable "No user message" error.
+		const compactionResume =
+			!ephemeral &&
+			!userPrompt &&
+			images.length === 0 &&
+			late.length === 0 &&
+			!existing?.conversationId &&
+			(compactionHandoff || hasCompactionSummary) &&
+			(lastRole === "toolResult" || lastRole === "assistant");
+		const prompt = resume ? RESUME_PROMPT : compactionResume ? COMPACTION_RESUME_PROMPT : userPrompt;
 		if (resume) deps.log?.("resume-turn", { conversation: existing?.conversationId }, "error");
+		if (compactionResume) deps.log?.("compaction-resume-turn", { key, handoff: compactionHandoff }, "info");
 		// An image-only message (no text) is valid on the ACP engine; only fail
 		// when there is nothing at all to send (no text, no images, no late
 		// tool results to deliver).
@@ -1621,34 +2346,203 @@ async function runTurnDriver(
 			finalize(stream, blocks, "error", "No user message to send to agy.");
 			return;
 		}
-		const rawWatermark = existing?.lastMessageCount ?? 0;
-		// Boundary fingerprint check (see boundaryFingerprint): a transcript
-		// mutated under the stored count (/tree, /fork, context-hook rewrites)
-		// resets the delta to the full digest instead of a silently wrong one.
-		// Records written before the fingerprint existed (digestBoundary unset)
-		// trust the count: the old code advanced it the same way, so reseting
-		// would dump a one-time full delta of history agy already holds.
-		const storedBoundary = existing?.digestBoundary;
-		const watermark =
-			rawWatermark > 0 &&
-			(storedBoundary === undefined ||
-				storedBoundary === boundaryFingerprint(context.messages[rawWatermark - 1]))
-				? rawWatermark
-				: 0;
 		// Late and resume turns re-open the conversation with a synthetic
 		// prompt; the digest would re-send context agy already holds (against a
 		// stale watermark: a failed pass never advances it), so skip it.
-		const engine = deps.engine ?? config.engine;
-		const promptBytes = Buffer.byteLength(prompt ?? "", "utf8");
-		const maxChars = digestMaxCharsForEngine(engine, promptBytes);
-		const digest =
-			config.digest && maxChars !== null && late.length === 0 && !resume
-				? buildContextDigest(context.messages, watermark, {
+		// Post-compaction handoff / compactionResume always ships the digest
+		// once even if config.digest is false, because the old agy conversation
+		// was rotated and the fresh conversation has no prior history.
+		// A joined run can outgrow the stream-json silent-drop cap on its own
+		// (issue #24): the digest budget used to absorb these bytes. Truncate
+		// oldest-first, keeping the newest run members; synthetic resume
+		// prompts have no run behind them and keep their existing behavior.
+		let deliveredPrompt = prompt ?? "";
+		let runTruncated = false;
+		if (engine !== "acp" && run.texts.length > 0) {
+			const budget = STREAM_JSON_PROMPT_CAP - STREAM_JSON_PROMPT_MARGIN;
+			if (Buffer.byteLength(deliveredPrompt, "utf8") > budget) {
+				const kept: string[] = [];
+				let used = 0;
+				for (let i = run.texts.length - 1; i >= 0; i--) {
+					const cost = Buffer.byteLength(run.texts[i], "utf8") + 2;
+					if (used + cost > budget - 16) break;
+					kept.unshift(run.texts[i]);
+					used += cost;
+				}
+				runTruncated = true;
+				if (kept.length > 0) {
+					deliveredPrompt = `[truncated]\n${kept.join("\n\n")}`;
+				} else {
+					// A single member bigger than the whole budget: hard-slice it
+					// (visible truncation) rather than ship a silently dropped
+					// turn (issue #2) or an empty prompt.
+					const head = Buffer.from(run.texts[run.texts.length - 1], "utf8").subarray(0, Math.max(0, budget - 32));
+					deliveredPrompt = `[truncated]\n${head.toString("utf8")}`;
+				}
+			}
+		}
+		// --- sync handoff mode (opt-in via AGY_HANDOFF=sync, ACP-only) ---
+		// The checkpoint/plan owns continuity instead of the digest: history
+		// ships as a framed resource block, the record persists the zeroed
+		// contract, and the settle bypasses the digest store writes. Legacy
+		// paths (late/strand redelivery, retry-dropped resume, post-compaction
+		// resume) and the churn latch stay on the digest flow.
+		// A fresh dispatch of the trailing user run opens a new steering window:
+		// everything up to here is the prompt the turn carries, so mid-park
+		// steers must land strictly after this index. Synthetic prompts (late
+		// strands, resume, compaction seeding) do NOT open one - their context
+		// may still hold undelivered steers. A steerLedFresh dispatch joins the
+		// steer into its prompt even with strands, so it owns a window too:
+		// the sweep that would normally claim the steer stays off.
+		if ((!resume && !compactionResume && late.length === 0) || steerLedFresh) {
+			steerCursors.set(key, { dispatchedAt: messageCount, deliveredThrough: 0 });
+		}
+		const handoffRuntime = deps.handoffRuntime;
+		const syncTurnRequested = config.handoff === "sync" && engine === "acp";
+		if (
+			syncTurnRequested &&
+			!ephemeral &&
+			!isContinuation &&
+			late.length === 0 &&
+			!resume &&
+			!compactionResume &&
+			!redeliveryConversation &&
+			!existing?.sync?.digestFallback
+		) {
+			const turn = new AcpHistorySync(context.messages, existing, { isBacklogShape: isBacklogUserShape });
+			syncTurn = turn;
+			deps.log?.(
+				"sync-plan",
+				{ key, kind: turn.plan.kind, reason: turn.plan.reason, fresh: turn.freshConversation, history: turn.plan.history.length },
+				"info",
+			);
+			if (existing && turn.plan.kind === "rebuild" && turn.plan.reason === "changed-prefix") {
+				// Count ONLY transcript churn (the checkpoint exists but the
+				// prefix moved: per-turn context-hook rewrites). Failure-induced
+				// rebuilds (invalidReason, unsettled submissions, first-enable
+				// missing checkpoints) are transient and must never pin the
+				// session to digest.
+				const streak = (handoffRuntime?.rebuildStreak.get(key) ?? 0) + 1;
+				handoffRuntime?.rebuildStreak.set(key, streak);
+				if (streak >= 3 && !existing.sync?.digestFallback) {
+					turn.markDigestFallback();
+					deps.log?.("sync-churn-fallback", { key, streak }, "warn");
+				}
+			} else if (turn.plan.kind !== "rebuild") {
+				handoffRuntime?.rebuildStreak.delete(key);
+			}
+			// Sync dispatches are always plain (the gate above excludes late,
+			// resume and compaction passes): the update decision is final here.
+			const syncSys = config.systemPrompt ? getCurrentSystemPrompt(context.messages) || undefined : undefined;
+			sysPlan = planSystemPrompt({
+				enabled: Boolean(config.systemPrompt),
+				engineIsAcp: true,
+				current: syncSys,
+				bound: !turn.freshConversation,
+				storedHash: existing?.systemPromptHash,
+				storedUpdates: existing?.systemPromptUpdates,
+				plain: true,
+			});
+			if (sysPlan.capped && !sysCapWarned.has(key)) {
+				sysCapWarned.add(key);
+				deps.log?.("sysprompt-update-capped", { key, updates: existing?.systemPromptUpdates }, "warn");
+			}
+			const sys = sysPlan.ship === "fresh" || sysPlan.ship === "update" ? syncSys : undefined;
+			const syncImages = [...images, ...late.flatMap((l) => l.images ?? [])];
+			try {
+				// inputFor hard-fails past the outbound frame budget and the
+				// coordinator calls throw on invariants: both must fail the turn
+				// visibly, not surface as an unhandled rejection.
+				const input = turn.inputFor({
+					prompt: buildFullPrompt(sys, "", userPrompt ?? "", { codemodeOnly: codemodeNote, acpToolsDirect, lean, sysPromptUpdate: sysPlan.ship === "update" }) + stageImageNote(syncImages),
+					images: syncImages,
+				});
+				turn.bound(key);
+				turn.dispatching();
+				handle = await deps.driver.run({
+					cwd,
+					model: agyModel,
+					effort,
+					mode: config.mode,
+					skipPermissions: config.skipPermissions,
+					timeoutMin: config.turnTimeoutMin,
+					inactivityMin: config.inactivityTimeoutMin,
+					conversationId: turn.boundConversationId,
+					prompt: input.prompt,
+					images: input.images,
+					agent: config.agent,
+					contextBlock: input.contextBlock,
+					onSessionBound: ({ sessionId }) => {
+						turn.adoptBinding(sessionId);
+						if (!rotationGuardArmed()) {
+							const rec = turn.record();
+							if (rec.conversationId) store.set(key, { ...rec, conversationId: rec.conversationId, ...sysRecordFields(false) });
+						}
+					},
+					onSessionLoadFailed: () => {
+						// session/load died: re-plan as a rebuild and ship the whole
+						// history to a fresh conversation; the gate re-opens there.
+						// The swap prompt is a fresh block into a NEW conversation:
+						// re-plan so the settle claims that decision. Keeping the
+						// bound plan would land the dead binding's update claim on
+						// the new conversation (inflated update count, or a capped
+						// plan pinning the new conversation to the old hash).
+						sysPlan = planSystemPrompt({
+							enabled: Boolean(config.systemPrompt),
+							engineIsAcp: true,
+							current: syncSys,
+							bound: false,
+							storedHash: undefined,
+							storedUpdates: undefined,
+							plain: true,
+						});
+						const fresh = turn.loadFailed({
+							prompt:
+								buildFullPrompt(config.systemPrompt ? getCurrentSystemPrompt(context.messages) || undefined : undefined, "", userPrompt ?? "", { codemodeOnly: codemodeNote, acpToolsDirect, lean }) +
+								stageImageNote(syncImages),
+							images: syncImages,
+						});
+						// Re-arm the settle: loadFailed invalidated and re-planned
+						// (phase syncing), and the swap prompt below is the turn's
+						// real dispatch — without this the settle finds a
+						// non-settleable coordinator and forces a second rebuild.
+						turn.bound(key);
+						turn.dispatching();
+						return { prompt: fresh.prompt, contextBlock: fresh.contextBlock, images: fresh.images };
+					},
+					signal: options?.signal,
+				});
+				handoffRuntime?.mode.set(key, "sync");
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				deps.log?.("turn-error", { reason: "dispatch-failed", error: msg }, "error");
+				finalize(stream, blocks, "error", err instanceof OutboundFrameBudgetError ? msg : isAuthErrorMessage(msg) ? authErrorMessage() : `agy failed to start: ${msg}`);
+				return;
+			}
+		}
+		const promptBytes = Buffer.byteLength(deliveredPrompt, "utf8");
+		// A truncated run ships alone: the digest budget is spent, and a
+		// marker-only digest beside a sliced prompt is noise that also breaks
+		// agy's server-side prompt cache.
+		const wantDigest = (config.digest || compactionHandoff || compactionResume) && !runTruncated;
+		const maxChars = digestMaxCharsForEngine(engine, promptBytes, config.acp.digestMaxChars);
+		// A late delivery into a conversation agy already holds stays digest-less
+		// (the digest would re-send context agy has); into a fresh conversation
+		// (post-preempt rotation, #33) the late prompt is the FIRST thing agy
+		// sees, so the digest must ship with it.
+		const digestSkipsLate = late.length > 0 && Boolean(existing?.conversationId);
+		const digestRes =
+			!syncTurn &&
+			wantDigest && maxChars !== null && !digestSkipsLate && !resume
+				? buildContextDigestResult(context.messages, watermark, {
 						bound: Boolean(existing?.conversationId),
 						seenSummaryId: existing?.digestSummaryId,
 						maxChars,
+						end: run.runStart,
+						includeLast: compactionResume,
 					})
-				: "";
+				: undefined;
+		const digest = digestRes?.text ?? "";
 		// Byte-level fail closed (issue #2): the char budget over-reserves for
 		// ASCII but a multibyte digest can still exceed the remaining byte
 		// room. ACP carries no prompt cap, so the check is stream-json only.
@@ -1658,6 +2552,36 @@ async function runTurnDriver(
 			promptBytes + STREAM_JSON_PROMPT_MARGIN + Buffer.byteLength(digest, "utf8") > STREAM_JSON_PROMPT_CAP
 				? ""
 				: digest;
+		// Watermark delivery invariant (issue #25 follow-up): the record may
+		// only claim what reached agy. When a built digest failed the byte
+		// check, nothing shipped, so the settle write HOLDS the pre-turn
+		// watermark - the whole window re-offers next turn, duplicating
+		// nothing because nothing arrived. (maxChars null is defensive: a
+		// spent budget co-occurs with runTruncated, which skips the digest
+		// deliberately.) Partial renders (budget cut the oldest turns) still
+		// advance: the hole can never re-fit under the newest-first budget,
+		// and re-offering it every turn would re-embed cap-sized duplicate
+		// blocks into agy's DB; the hole is logged instead.
+		const digestDropped = wantDigest && (maxChars === null || (digest !== "" && !digestFinal));
+		if (digestDropped) {
+			nextCount = existing?.lastMessageCount ?? watermark;
+			nextBoundary = existing?.digestBoundary;
+		}
+		if (!syncTurn)
+			deps.log?.(
+				"digest",
+				{
+					engine,
+					bound: Boolean(existing?.conversationId),
+					maxChars,
+					bytes: digestFinal ? Buffer.byteLength(digestFinal, "utf8") : 0,
+					windowStart: digestRes?.windowStart,
+					windowEnd: digestRes?.windowEnd,
+					deliveredFrom: digestRes?.deliveredFrom,
+					shipped: Boolean(digestFinal),
+				},
+				digestDropped ? "warn" : "info",
+			);
 		// The delivered summary id persists only when a digest actually shipped:
 		// late/resume/budget-skipped turns carry the previous id forward so the
 		// summary is not lost to a turn that never delivered it.
@@ -1674,38 +2598,61 @@ async function runTurnDriver(
 		// The uri is suffixed per turn so a deduping server cannot serve stale
 		// content on turn 2+.
 		const embeddedDigest = deps.engine === "acp" && digestFinal ? digestFinal : undefined;
-		// G10, fresh conversations only (bound conversations ride agy's own
-		// history; re-sending would bloat every prompt and bust the cache).
-		// stream-json delivery is a staged agent file, NOT prompt text: agy's
-		// stream-json path silently drops any turn past a ~25KB input cap and
-		// the dropped turn leaves the conversation permanently unresponsive
-		// (issue #2, probed 2026-09-30), and the block routinely crossed it.
-		// ACP keeps the inline block (JSON-RPC transport; --agent is a CLI
-		// feature). A user-configured agent always wins: never clobber it.
-		const gateOpen = config.systemPrompt && !existing?.conversationId;
-		const rawSysPrompt = gateOpen ? getCurrentSystemPrompt(context.messages) || undefined : undefined;
-		let sysPrompt = rawSysPrompt;
+		// G10: fresh conversations ship the block; on ACP a bound conversation
+		// whose prompt changed mid-session ships one update block (issue #45).
+		// stream-json stays fresh-only: its delivery is a staged agent file
+		// fixed per process, and an inline block risks the ~25KB silent drop
+		// that leaves a conversation permanently unresponsive (issue #2, probed
+		// 2026-09-30). ACP keeps the inline block (JSON-RPC transport; --agent
+		// is a CLI feature). A user-configured agent always wins: never clobber.
+		const rawSysPrompt = config.systemPrompt ? getCurrentSystemPrompt(context.messages) || undefined : undefined;
+		if (!syncTurn) {
+			sysPlan = planSystemPrompt({
+				enabled: Boolean(config.systemPrompt),
+				engineIsAcp: deps.engine === "acp",
+				current: rawSysPrompt,
+				bound: Boolean(existing?.conversationId),
+				storedHash: existing?.systemPromptHash,
+				storedUpdates: existing?.systemPromptUpdates,
+				// Late strands, resume seeds and compaction tails are synthetic
+				// prompts: the update waits for the next plain user turn.
+				plain: !resume && !compactionResume && late.length === 0,
+			});
+			if (sysPlan.capped && !sysCapWarned.has(key)) {
+				sysCapWarned.add(key);
+				deps.log?.("sysprompt-update-capped", { key, updates: existing?.systemPromptUpdates }, "warn");
+			}
+		}
+		const shipSys = sysPlan !== undefined && (sysPlan.ship === "fresh" || sysPlan.ship === "update");
+		let sysPrompt = shipSys ? rawSysPrompt : undefined;
 		let agent = config.agent;
 		if (deps.engine !== "acp") {
-			if (rawSysPrompt && !config.agent) {
-				const stagedName = stageSyspromptAgent(
-					[SYSTEM_PROMPT_PREAMBLE, rawSysPrompt, TOOL_PRIORITY_NOTE].join("\n\n"),
-				);
+			if (sysPrompt && !config.agent) {
+				const stagedBody = [
+					SYSTEM_PROMPT_PREAMBLE,
+					rawSysPrompt,
+					toolNotes({ codemodeOnly: codemodeNote, acpToolsDirect, lean }),
+				].join("\n\n");
+				const stagedName = stageSyspromptAgent(stagedBody);
 				if (stagedName) {
+					// Issue #30 telemetry: separates "scrub ran, still 429" from
+					// "pi reworded upstream and the scrub no longer matches".
+					const scrub = carrierScrubInfo(stagedBody);
+					deps.log?.("sysprompt-scrub", { opening: scrub.opening, docsLine: scrub.docsLine }, "info");
 					agent = stagedName;
 					sysPrompt = undefined;
 					stagedAgentName = stagedName;
 				}
 				// Staging failed: inline fallback. The silent-drop guard below
 				// keeps the resulting cap failure visible instead of quiet.
-			} else if (rawSysPrompt && config.agent && !warnedUserAgentConflict) {
+			} else if (sysPrompt && config.agent && !warnedUserAgentConflict) {
 				warnedUserAgentConflict = true;
 				deps.log?.(
 					"sysprompt-agent-conflict",
 					{ agent: config.agent, effect: "system prompt ships inline in the prompt (over-cap drop risk)" },
 					"warn",
 				);
-			} else if (!rawSysPrompt && !config.agent && existing?.conversationId) {
+			} else if (!sysPrompt && !config.agent && existing?.conversationId) {
 				// Gate closed (bound conversation): pass the carrier staged for
 				// THIS conversation, if any, so the driver profile never drifts on
 				// "agent" and a respawned process reloads its own instructions.
@@ -1716,42 +2663,99 @@ async function runTurnDriver(
 		// prompt is text-only); user-message images ride them on ACP natively
 		// and staged files on stream-json.
 		const runImages = [...images, ...late.flatMap((l) => l.images ?? [])];
+		// Issue #25: an ACP session/load failure silently creates a fresh agy
+		// conversation mid-turn, and the bound-mode prompt (G10 gate closed by
+		// the binding, bound:true digest skipping own turns) would ship blind.
+		// This variant is built as-if-fresh; the driver swaps it in only when
+		// the load actually fails. stream-json cannot detect that drop, so it
+		// is ACP-only.
+		const requestConversation = redeliveryConversation ?? existing?.conversationId ?? null;
+		const acpFallback =
+			!syncTurn && deps.engine === "acp" && requestConversation && !resume && late.length === 0
+				? (() => {
+						const fbSys = config.systemPrompt
+							? getCurrentSystemPrompt(context.messages) || undefined
+							: undefined;
+						const freshDigest = wantDigest
+							? buildContextDigestResult(context.messages, 0, {
+									bound: false,
+									maxChars: config.acp.digestMaxChars,
+									end: run.runStart,
+									includeLast: compactionResume,
+								})
+							: null;
+						// Both features off: the variant would equal the plain prompt.
+						if (!fbSys && !freshDigest?.text) return undefined;
+						return {
+							prompt: buildFullPrompt(fbSys, "", deliveredPrompt, { codemodeOnly: codemodeNote, acpToolsDirect, lean }) + stageImageNote(runImages),
+							contextBlock: freshDigest?.text
+								? {
+										uri: `urn:pi-bridge:context-digest/fresh/${messageCount}`,
+										text: `${DIGEST_PREAMBLE}\n\n${freshDigest.text}`,
+									}
+								: undefined,
+						};
+					})()
+				: undefined;
+		// Late delivery keeps the context-free framing only when agy already
+		// holds the conversation; a fresh conversation gets the full composition
+		// (system prompt + digest) with the late results appended (#33).
+		const freshLate = late.length > 0 && !existing?.conversationId;
 		const fullPrompt =
-			(late.length > 0
-				? buildLateResultPrompt(late, prompt || undefined)
-				: buildFullPrompt(sysPrompt, embeddedDigest ? "" : digestFinal, prompt ?? "")) +
+			(late.length > 0 && !freshLate
+				? buildLateResultPrompt(late, deliveredPrompt || undefined)
+				: buildFullPrompt(sysPrompt, embeddedDigest ? "" : digestFinal, deliveredPrompt, {
+						codemodeOnly: codemodeNote,
+						acpToolsDirect,
+						lean,
+						// Inert unless sysPrompt is set (update ship): the preamble
+						// swap only applies inside a shipped block.
+						sysPromptUpdate: sysPlan?.ship === "update",
+					}) + (freshLate ? `\n\n${buildLateResultPrompt(late)}` : "")) +
 			stageImageNote(runImages);
-		try {
-			handle = await deps.driver.run({
-				cwd,
-				model: agyModel,
-				effort,
-				mode: config.mode,
-				skipPermissions: config.skipPermissions,
-				timeoutMin: config.turnTimeoutMin,
-				inactivityMin: config.inactivityTimeoutMin,
-				conversationId: redeliveryConversation ?? existing?.conversationId ?? null,
-				prompt: fullPrompt,
-				images: runImages.length > 0 ? runImages : undefined,
-				agent,
-				contextBlock: embeddedDigest
-					? {
-							uri: `urn:pi-bridge:context-digest/${messageCount}`,
-							text: `${DIGEST_PREAMBLE}\n\n${embeddedDigest}`,
-						}
-					: undefined,
-				signal: options?.signal,
-			});
-		} catch (err) {
-			const msg = err instanceof Error ? err.message : String(err);
-			// Release stranded claims: the delivery never started, so the next
-			// pass must find them undelivered (tombstone-borne items have no
-			// callId and stay consumed, as before).
-			for (const l of late) if (l.callId) deps.roundTrips.unclaim(l.callId);
-			deps.log?.("turn-error", { reason: "driver-start-failed", error: msg }, "error");
-			finalize(stream, blocks, "error", `agy failed to start: ${msg}`);
-			return;
+		if (!syncTurn) {
+			try {
+				handle = await deps.driver.run({
+					cwd,
+					model: agyModel,
+					effort,
+					mode: config.mode,
+					skipPermissions: config.skipPermissions,
+					timeoutMin: config.turnTimeoutMin,
+					inactivityMin: config.inactivityTimeoutMin,
+					conversationId: redeliveryConversation ?? existing?.conversationId ?? null,
+					prompt: fullPrompt,
+					images: runImages.length > 0 ? runImages : undefined,
+					agent,
+					fallback: acpFallback,
+					contextBlock: embeddedDigest
+						? {
+								uri: `urn:pi-bridge:context-digest/${messageCount}`,
+								text: `${DIGEST_PREAMBLE}\n\n${embeddedDigest}`,
+							}
+						: undefined,
+					signal: options?.signal,
+				});
+				if (!ephemeral) handoffRuntime?.mode.set(key, "digest");
+				digestDispatched = true;
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				// Release stranded claims: the delivery never started, so the next
+				// pass must find them undelivered (tombstone-borne items have no
+				// callId and stay consumed, as before).
+				for (const l of late) if (l.callId) deps.roundTrips.unclaim(l.callId);
+				deps.log?.("turn-error", { reason: "driver-start-failed", error: msg }, "error");
+				finalize(stream, blocks, "error", isAuthErrorMessage(msg) ? authErrorMessage() : `agy failed to start: ${msg}`);
+				return;
+			}
 		}
+	}
+
+	if (!handle) {
+		// Unreachable in practice: every non-finalized path above dispatched a
+		// turn. Fail visibly instead of arguing with the type checker.
+		finalize(stream, blocks, "error", "agy turn was not dispatched");
+		return;
 	}
 
 	ensureStarted(stream, blocks);
@@ -1761,8 +2765,11 @@ async function runTurnDriver(
 	// the cumulative task dir never re-reports older turns' logs.
 	const turnStartMs = Date.now();
 	let nativeBackgroundSeen = false;
-	// Issue #16 guard: quota reclassification applies to text-only turns only.
+	// Issue #16 guard: after thought/tool activity only the strict agy notice
+	// signature reclassifies, checked against the text emitted after the last
+	// non-text activity (tailText); text-only turns keep the loose detection.
 	let sawToolOrThought = false;
+	let tailText = "";
 	const feats: ActivityFeatures = {
 		replay: deps.replay,
 		nativeActive: deps.nativeActive,
@@ -1780,7 +2787,12 @@ async function runTurnDriver(
 		for (;;) {
 			const activity = await h.next();
 			if (!activity) break;
-			if (activity.type !== "text" && activity.type !== "usage") sawToolOrThought = true;
+			if (activity.type === "text") {
+				tailText += activity.delta;
+			} else if (activity.type !== "usage") {
+				sawToolOrThought = true;
+				tailText = "";
+			}
 			if (consumeActivity(stream, blocks, activity, diffCtx, cwd, feats) === "parked") return "parked";
 		}
 	};
@@ -1792,18 +2804,36 @@ async function runTurnDriver(
 		// into. Only when no record exists: an unbound run() cannot have
 		// recreated a conversation, so the snapshot id is the real one, and
 		// the staged agent must move with the binding or a stream-json resume
-		// re-runs without its carrier-agent profile.
-		if (!existing) {
+		// re-runs without its carrier-agent profile. A bound ACP turn that
+		// shipped an update block also claims its hash here: the park proves
+		// the prompt reached the conversation (issue #45).
+		if (!ephemeral && !rotationGuardArmed()) {
 			const parkedConv = deps.driver.snapshot().conversationId;
 			if (parkedConv) {
-				store.set(key, {
-					conversationId: parkedConv,
-					lastStepIdx: -1,
-					lastMessageCount: messageCount,
-					digestBoundary: settleBoundary,
-					digestSummaryId: settleSummaryId,
-				});
-				if (stagedAgentName) stagedAgentByConversation.set(parkedConv, stagedAgentName);
+				if (syncTurn) {
+					// Sync persists the zeroed contract with the adopted binding;
+					// a rebuild that parked already carried the compaction summary
+					// as history, so the latch has no second consumer.
+					syncTurn.adoptBinding(parkedConv);
+					const rec = syncTurn.record();
+					if (rec.conversationId) store.set(key, { ...rec, conversationId: rec.conversationId, ...sysRecordFields(true) });
+					if (syncTurn.freshConversation) deps.pendingCompactionHandoff?.delete(key);
+				} else if (!existing) {
+					store.set(key, {
+						conversationId: parkedConv,
+						lastStepIdx: -1,
+						lastMessageCount: nextCount,
+						digestBoundary: nextBoundary,
+						digestSummaryId: settleSummaryId,
+						...sysRecordFields(true),
+					});
+					deps.pendingCompactionHandoff?.delete(key);
+					if (stagedAgentName) stagedAgentByConversation.set(parkedConv, stagedAgentName);
+				} else if (sysPlan?.ship === "update" && parkedConv === existing.conversationId) {
+					// A park proves the prompt reached the conversation: claim the
+					// update so the continuation settle never re-ships it.
+					store.set(key, { ...existing, conversationId: parkedConv, ...sysRecordFields(true) });
+				}
 			}
 		}
 		return;
@@ -1830,7 +2860,7 @@ async function runTurnDriver(
 		outcome.modelOutputSeen === false &&
 		Boolean(existing?.conversationId);
 	if (silentDrop || poisonedResume) {
-		if (existing?.conversationId || outcome.conversationId) {
+		if (!ephemeral && (existing?.conversationId || outcome.conversationId)) {
 			store.delete(key);
 			if (outcome.conversationId) stagedAgentByConversation.delete(outcome.conversationId);
 		}
@@ -1860,13 +2890,33 @@ async function runTurnDriver(
 	}
 	// Issue #16: agy streams the account quota notice as agent text and ends
 	// the turn OK; settle it as a retryable error so provider failover fires.
-	// Text-only turns only, and the binding is untouched below: the
-	// conversation itself is healthy, unlike the silentDrop signature above.
-	if (outcome.status === "OK" && !outcome.aborted && !sawToolOrThought) {
-		const quota = detectQuotaNotice(outcome.response);
+	// Loose detection on text-only turns, strict signature after thought/tool
+	// activity; the full response backs up tailText when a stray activity
+	// wiped it. Accepted limit: a notice preceded by prose on the same
+	// post-activity text run leaves the start anchor unmet and stays a reply
+	// (scanning for the signature anywhere would reclassify real quota
+	// prose). The binding is untouched below: the conversation itself is
+	// healthy, unlike the silentDrop signature above.
+	if (outcome.status === "OK" && !outcome.aborted) {
+		const quota = sawToolOrThought
+			? detectStrictQuotaNotice(tailText) || detectStrictQuotaNotice(outcome.response)
+			: detectQuotaNotice(outcome.response);
 		if (quota) {
 			deps.log?.("turn-error", { reason: "quota-exhausted", resetsIn: quota.resetsIn ?? null }, "error");
 			finalize(stream, blocks, "error", quotaErrorMessage(quota));
+			return;
+		}
+		// Same strand as the quota notice: agy can settle a logged-out account
+		// as notice text with end_turn instead of a driver error. Post-activity
+		// detection adds a vendor-marker gate (work reports legitimately start
+		// with the same phrases); auth settles fail-fast (login is a human
+		// action, no failover).
+		const auth = sawToolOrThought
+			? detectStrictAuthNotice(tailText) || detectStrictAuthNotice(outcome.response)
+			: detectAuthNotice(outcome.response);
+		if (auth) {
+			deps.log?.("turn-error", { reason: "auth-expired" }, "error");
+			finalize(stream, blocks, "error", authErrorMessage());
 			return;
 		}
 	}
@@ -1875,41 +2925,179 @@ async function runTurnDriver(
 	// fix: sweep and deliver as a late run in the same conversation. Single
 	// shot: claims are single-use, so a re-delivered strand cannot reappear
 	// here; a late run that parks hands recovery to the next pi pass.
-	if (isContinuation && outcome.status === "OK" && !outcome.aborted) {
-		const more = collectStranded();
-		if (more.length > 0) {
+	// A late-start failure must invalidate the sync contract below: its
+	// checkpoint would claim the steer agy never received.
+	let lateStartFailed = false;
+	if (!ephemeral && isContinuation && outcome.status === "OK" && !outcome.aborted) {
+		const more = steerLedFresh ? [] : collectStranded();
+		// Steered messages join the same late run: pi delivered them into the
+		// context while the turn was parked and the reentry pass sent nothing
+		// to agy, so this sweep is the only delivery window left.
+		if (!steerLedFresh && (more.length > 0 || steered.length > 0)) {
 			const conv = redeliveryConversation ?? outcome.conversationId ?? existing?.conversationId ?? null;
-			deps.log?.("escalated-redelivery-turn", { tools: more.map((s) => s.name), conversation: conv }, "info");
-			const moreImages = more.flatMap((s) => s.images ?? []);
-			try {
-				const lateHandle = await deps.driver.run({
-					cwd,
-					model: agyModel,
-					effort,
-					mode: config.mode,
-					skipPermissions: config.skipPermissions,
-					timeoutMin: config.turnTimeoutMin,
-					inactivityMin: config.inactivityTimeoutMin,
-					conversationId: conv,
-					prompt: buildLateResultPrompt(more) + stageImageNote(moreImages),
-					images: moreImages.length > 0 ? moreImages : undefined,
-					agent: config.agent ?? (conv ? stagedAgentByConversation.get(conv) : undefined),
-					signal: options?.signal,
-				});
-				if ((await drainTurn(lateHandle)) === "parked") return;
-				outcome = await lateHandle.outcome;
-			} catch (err) {
-				// Release the claims so the next pass can retry the delivery.
-				for (const l of more) if (l.callId) deps.roundTrips.unclaim(l.callId);
+			const steerText = steered.map((s) => s.text).filter(Boolean).join("\n\n");
+			const latePrompt = more.length > 0 ? buildLateResultPrompt(more, steerText || undefined) : steerText;
+			// stream-json silently drops any prompt past the cap (issue #2) and
+			// the dropped turn leaves the conversation unresponsive: slice the
+			// steer visibly instead of killing it.
+			const lateBudget = STREAM_JSON_PROMPT_CAP - STREAM_JSON_PROMPT_MARGIN;
+			let deliveredLatePrompt = latePrompt;
+			if ((deps.engine ?? config.engine) !== "acp" && Buffer.byteLength(latePrompt, "utf8") > lateBudget) {
+				deliveredLatePrompt = `[truncated]\n${Buffer.from(latePrompt, "utf8").subarray(0, Math.max(0, lateBudget - 32)).toString("utf8")}`;
 				deps.log?.(
-					"turn-error",
-					{ reason: "redelivery-start-failed", error: err instanceof Error ? err.message : String(err) },
-					"error",
+					"turn-warning",
+					{ reason: "steer-prompt-truncated", bytes: Buffer.byteLength(latePrompt, "utf8"), budget: lateBudget },
+					"warn",
 				);
+			}
+			const moreImages = [...more.flatMap((s) => s.images ?? []), ...steered.flatMap((s) => s.images)];
+			deps.log?.(
+				"steered-redelivery-turn",
+				{ tools: more.map((s) => s.name), steered: steered.length, conversation: conv },
+				"info",
+			);
+			if (!conv) {
+				// Unbindable: a brand-new conversation would answer the steer with
+				// zero context. Release the claims and hold the watermark - the
+				// digest re-offers the steer once a conversation is bound.
+				for (const l of more) if (l.callId) deps.roundTrips.unclaim(l.callId);
+				lateStartFailed = true;
+				if (steered.length > 0) {
+					nextCount = steered[0].index;
+					nextBoundary = boundaryFingerprint(context.messages[steered[0].index - 1]);
+				}
+				deps.log?.("turn-warning", { reason: "steer-redelivery-unbound", steered: steered.length }, "warn");
+			} else {
+				try {
+					const lateHandle = await deps.driver.run({
+						cwd,
+						model: agyModel,
+						effort,
+						mode: config.mode,
+						skipPermissions: config.skipPermissions,
+						timeoutMin: config.turnTimeoutMin,
+						inactivityMin: config.inactivityTimeoutMin,
+						conversationId: conv,
+						prompt: deliveredLatePrompt + stageImageNote(moreImages),
+						images: moreImages.length > 0 ? moreImages : undefined,
+						agent: config.agent ?? (conv ? stagedAgentByConversation.get(conv) : undefined),
+						signal: options?.signal,
+					});
+					// Accepted by agy from here on: a parked late run hands
+					// recovery to the next pass, which must not re-collect it.
+					const cursor = steerCursors.get(key);
+					if (cursor && steered.length > 0) cursor.deliveredThrough = steered[steered.length - 1].index + 1;
+					if ((await drainTurn(lateHandle)) === "parked") return;
+					outcome = await lateHandle.outcome;
+				} catch (err) {
+					// Release the claims so the next pass can retry the delivery.
+					for (const l of more) if (l.callId) deps.roundTrips.unclaim(l.callId);
+					// A steer has no registry to re-arm, only the digest window: hold
+					// the watermark AND the boundary fingerprint at the first
+					// undelivered message, or the next turn reads the mismatched
+					// boundary as a mutated transcript and resets to full history.
+					lateStartFailed = true;
+					if (steered.length > 0) {
+						nextCount = steered[0].index;
+						nextBoundary = boundaryFingerprint(context.messages[steered[0].index - 1]);
+					}
+					deps.log?.(
+						"turn-error",
+						{ reason: "redelivery-start-failed", error: err instanceof Error ? err.message : String(err) },
+						"error",
+					);
+				}
 			}
 		}
 	}
-	if (outcome.conversationId) {
+	// Sync settle: the orchestrator owns the record write (zeroed contract),
+	// so the digest settle below is bypassed entirely. A continuation of a
+	// parked sync turn reconstructs the coordinator from the record (the
+	// live re-attach fires no hooks) and marks it dispatched so the two-step
+	// settle can terminal. A digest redelivery over a sync-latched session
+	// (dead handle, deadIds) settles digest-shaped instead.
+	const syncContract =
+		syncTurn !== undefined ||
+		(isContinuation && !digestDispatched && !ephemeral && deps.handoffRuntime?.mode.get(key) === "sync");
+	if (syncContract && !ephemeral) {
+		try {
+			const recon = syncTurn
+				? undefined
+				: new AcpHistorySync(context.messages, existing, {
+						continuation: isContinuation,
+						isBacklogShape: isBacklogUserShape,
+					});
+			// Only a moved prefix (context-hook rewrite mid-park) means the old
+			// conversation can no longer match the transcript. A steered
+			// continuation (new-user-during-turn) is NOT divergence: the steering
+			// carrier already delivered the steer into this conversation, so the
+			// terminal checkpoint stays correct and warm continuation survives.
+			// issue #40: patch by @rochecompaan, landed with the predicate
+			// narrowed from plan.kind !== resume to this single reason.
+			const divergedContinuation = recon !== undefined && recon.plan.reason === "changed-inflight-prefix";
+			let settleSync: AcpHistorySync;
+			let result: { settled: "terminal" } | { settled: "invalidated"; reason: string };
+			if (divergedContinuation) {
+				// The transcript diverged while the turn was parked (for example,
+				// a context-paging extension trimmed older turns before the
+				// continuation). This continuation still ran on the old ACP
+				// conversation, so stamping a terminal checkpoint for the trimmed
+				// transcript would pin subsequent turns to that stale conversation.
+				// Invalidate instead so the next user turn rebuilds fresh.
+				recon.invalidate(recon.plan.reason);
+				const convId = outcome.conversationId ?? existing?.conversationId ?? null;
+				if (convId) recon.adoptBinding(convId);
+				settleSync = recon;
+				result = { settled: "invalidated", reason: recon.plan.reason };
+			} else {
+				if (recon) {
+					recon.bound(key);
+					recon.dispatching();
+					settleSync = recon;
+				} else {
+					settleSync = syncTurn!;
+				}
+				result = settleSync.finish(
+					{
+						// A late-start failure leaves the steer undelivered: a terminal
+						// checkpoint would claim it. Invalidate so the next turn re-plans
+						// and the rebuild re-ships the steer as the newest user entry.
+						ok: outcome.status === "OK" && !lateStartFailed,
+						conversationId: outcome.conversationId ?? null,
+						aborted: outcome.aborted,
+						promptAttempted: outcome.promptAttempted,
+						promptTerminal: outcome.promptTerminal,
+					},
+					blocks.partial,
+					context.messages,
+					existing?.conversationId,
+				);
+			}
+			deps.log?.(
+				"sync-settle",
+				{
+					key,
+					settled: result.settled,
+					...("reason" in result ? { reason: result.reason } : {}),
+					conversation: outcome.conversationId,
+				},
+				"info",
+			);
+			const record = settleSync.record();
+			if (record.conversationId && !rotationGuardArmed()) {
+				store.set(key, { ...record, conversationId: record.conversationId, ...sysRecordFields(outcome.status === "OK" && !outcome.aborted) });
+				// A rebuild shipped the compaction summary as history; the one-shot
+				// latch has no second consumer.
+				if (settleSync.freshConversation) deps.pendingCompactionHandoff?.delete(key);
+			}
+		} catch (err) {
+			// A settle invariant failure must not surface as an unhandled
+			// rejection (the caller is void): dropping the record forces a
+			// named rebuild next turn, the safe direction.
+			deps.log?.("sync-settle-failed", { key, error: err instanceof Error ? err.message : String(err) }, "error");
+			store.delete(key);
+		}
+	} else if (!ephemeral && outcome.conversationId) {
 		// A different id than the stored one means the driver recreated the
 		// conversation under us (ACP session-load fallback, stream-json CLI
 		// dropping a stale --conversation). The recreated conversation has seen
@@ -1919,17 +3107,31 @@ async function runTurnDriver(
 		// #1). The recreation turn itself is past the gate, so it is the
 		// documented residual; recovery starts on the next turn.
 		if (existing?.conversationId && outcome.conversationId !== existing.conversationId) {
-			store.delete(key);
-			stagedAgentByConversation.delete(existing.conversationId);
+			if (redeliverySideTrip) {
+				deps.log?.("redelivery-side-trip", { conversation: outcome.conversationId, key }, "info");
+			} else {
+				store.delete(key);
+				stagedAgentByConversation.delete(existing.conversationId);
+			}
 		} else if (outcome.status === "OK" && !outcome.aborted) {
-			store.set(key, {
-				conversationId: outcome.conversationId,
-				lastStepIdx: -1,
-				lastMessageCount: messageCount,
-				digestBoundary: settleBoundary,
-				digestSummaryId: settleSummaryId,
-			});
-			if (stagedAgentName) stagedAgentByConversation.set(outcome.conversationId, stagedAgentName);
+			if (rotationGuardArmed()) {
+				deps.log?.("rotation-binding-deferred", { conversation: outcome.conversationId, key }, "info");
+			} else {
+				store.set(key, {
+					conversationId: outcome.conversationId,
+					lastStepIdx: -1,
+					lastMessageCount: nextCount,
+					digestBoundary: nextBoundary,
+					digestSummaryId: settleSummaryId,
+					...sysRecordFields(true),
+					// The churn latch must survive digest turns (store.set
+					// replaces the record), or the gate re-opens next turn and
+					// the session alternates rebuild/digest forever.
+					...(existing?.sync?.digestFallback ? { sync: existing.sync } : {}),
+				});
+				deps.pendingCompactionHandoff?.delete(key);
+				if (stagedAgentName) stagedAgentByConversation.set(outcome.conversationId, stagedAgentName);
+			}
 		}
 		// A failed or aborted turn on the SAME conversation keeps the pre-turn
 		// record: whether the prompt actually landed in agy's DB is not
@@ -1942,7 +3144,7 @@ async function runTurnDriver(
 		return;
 	}
 	if (outcome.status === "ERROR") {
-		finalize(stream, blocks, "error", outcome.error ?? "agy turn failed");
+		finalize(stream, blocks, "error", (outcome.error && isAuthErrorMessage(outcome.error)) ? authErrorMessage() : outcome.error ?? "agy turn failed");
 		return;
 	}
 	if (blocks.textIdx === null && outcome.response) {
@@ -1951,10 +3153,15 @@ async function runTurnDriver(
 	if (blocks.textIdx === null && blocks.thinkingIdx === null) {
 		ensureTextOpen(stream, blocks);
 	}
-	if (nativeBackgroundSeen && outcome.conversationId) {
+	if (!ephemeral && nativeBackgroundSeen && outcome.conversationId) {
 		deps.onNativeBackground?.({ conversationId: outcome.conversationId, turnStartMs });
 		deps.log?.("native-background-arm", { conversation: outcome.conversationId, turnStartMs }, "info");
 	}
+	// Multi-inference billing sums in usage.input + usage.cacheRead can exceed
+	// model.contextWindow even when live occupancy (totalTokens) is well under
+	// the window. Clamp before emitting stop so pi-ai's isContextOverflow()
+	// Case 2 does not trigger a phantom overflow compaction on a healthy turn.
+	clampOverflowUsage(blocks.partial.usage, model.contextWindow);
 	finalize(stream, blocks, "stop");
 }
 
@@ -1966,6 +3173,13 @@ export function createStreamSimple(
 	deps: StreamSimpleDeps,
 ): (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) => AssistantMessageEventStream {
 	const { entries, store, roundTrips } = deps;
+	// Per-provider handoff runtime: the park-time mode latch (continuations
+	// must settle under the same contract as the parked turn) and the churn
+	// gate's consecutive-rebuild counter, both keyed by session key.
+	const handoffRuntime = {
+		mode: new Map<string, "digest" | "sync">(),
+		rebuildStreak: new Map<string, number>(),
+	};
 
 	return function streamSimple(model, context, options) {
 		const stream = createAssistantMessageEventStream();
@@ -2034,6 +3248,19 @@ export function createStreamSimple(
 			);
 			return stream;
 		}
+		const gateMissing = deps.gateUnavailable?.();
+		if (gateMissing) {
+			const partial = newAssistant(model);
+			const blocks: BlockState = { partial, textIdx: null, thinkingIdx: null, started: false };
+			deps.log?.("turn-error", { reason: "approval-gate-unavailable" }, "warn");
+			finalize(
+				stream,
+				blocks,
+				"error",
+				`The approval gate is required but not active (${gateMissing}), so agy's native tools would run without pi-side approval. Restart pi; /agy doctor shows the bridge state.`,
+			);
+			return stream;
+		}
 		if (selected && roundTrips) {
 			void runTurnDriver(stream, model, context, options, entries, store, {
 				driver: selected,
@@ -2043,11 +3270,17 @@ export function createStreamSimple(
 				onNativeEvent: deps.onNativeEvent,
 				onNativeBackground: deps.onNativeBackground,
 				roster: deps.roster,
+				pendingCompactionHandoff: deps.pendingCompactionHandoff,
+				handoffRuntime,
+				hasActiveTool: deps.hasActiveTool,
 				// Record the engine of the driver that will ACTUALLY run: if the
 				// ACP driver is absent, the config switch falls back to stream,
 				// and keying the session as @acp would store a stream
 				// conversationId under the wrong engine scope.
 				engine: selected === deps.acpDriver ? "acp" : "stream-json",
+				// Lean rides the ACP driver only: on the stream fallback the
+				// default-agent carrier surface is the contract.
+				leanAgent: selected === deps.acpDriver ? deps.leanAgent : undefined,
 				log: deps.log,
 			});
 		} else {

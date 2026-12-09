@@ -42,6 +42,9 @@ import {
 	type Mode,
 } from "@estebanforge/pi-ask-shared";
 import { extensionsDataDir, loadConfig, type AgyMode, type ThinkingTier } from "./config.js";
+import { detectPermissionGateExtensions, resolveGateMode } from "./approval-detect.js";
+import { gateHooksStaged } from "./approval-hook.js";
+import { bridgeMcpConfigDir } from "./mcp-server.js";
 import { redactText } from "./redact.js";
 import { acquireBridgeSuppression } from "./mcp-registration.js";
 import { AGY_EFFORT_ORDER, spawnAgyModelsRaw, toAgyEffort } from "./models.js";
@@ -64,7 +67,7 @@ COMPACT OUTPUT (param: digest): when true, the prompt is prefixed to request com
 THINKING LEVEL (params: thinking, effort - SYNONYMS for one knob):
 - pi calls it thinking, agy calls it effort. Same thing. Pass ONE of the two.
 - Values (pi vocabulary): minimal|low|medium|high|xhigh|max. Clamped to agy's low|medium|high; unknown values fall back to low. "peer review on high thinking" -> thinking: "high".
-- An explicit level beats a tier embedded in model ("flash high") and the configured default. Omit both for the configured default.`;
+- An explicit level beats a tier embedded in model ("gemini-4-carbon-high") and the configured default. Omit both for the configured default.`;
 
 // Delegations legitimately run long (research, review, analysis); a short
 // default kills the run mid-task and the caller re-pays the whole prompt.
@@ -249,6 +252,8 @@ async function runAgyProcess(o: {
 				stdio: ["ignore", "pipe", "pipe"],
 				shell: false,
 				detached: true,
+				// win32: prevent conhost flash in console-less hosts (issue #42, @JsonSong89).
+				windowsHide: true,
 			});
 			proc.stdout?.setEncoding("utf8");
 			proc.stderr?.setEncoding("utf8");
@@ -669,13 +674,13 @@ export async function registerAskAntigravityTool(
 			model: Type.Optional(
 				Type.String({
 					description:
-						"Model alias or exact id. Friendly: 'flash', 'pro', 'gemini'. Add a tier: 'flash high'. Pin a version: '3.5 flash'. Exact: 'gemini-3.6-flash-medium'. Omit for the configured default.",
+						"Model alias or exact id. Omit for the configured default (gemini-4-hydrogen, fast all-rounder). Gemini 4 lines: 'gemini-4-hydrogen' (default), 'gemini-4-neon' (more capable), 'gemini-4-carbon' (most capable). Tier via suffix: 'gemini-4-carbon-high'. Legacy 'flash'/'pro' resolve to the deprecated 3.x era.",
 				}),
 			),
 			thinking: Type.Optional(
 				Type.String({
 					description:
-						"Thinking level (= agy effort tier). pi vocabulary: minimal|low|medium|high|xhigh|max, clamped to agy's low|medium|high (unknown values fall back to low). Overrides a tier embedded in `model`. Omit for the configured default.",
+						"Thinking level (= agy effort tier). pi vocabulary: minimal|low|medium|high|xhigh|max; passes through when the target model lists the tier (the Gemini 4 line ships xhigh) and clamps to the nearest tier below otherwise. Overrides a tier embedded in `model`. Omit for the configured default.",
 				}),
 			),
 			effort: Type.Optional(
@@ -825,6 +830,20 @@ export async function registerAskAntigravityTool(
 					details: emptyDetails(),
 				};
 			}
+			// Provider-parity gate wiring: the delegated spawn must ride the staged gate (driver.ts adds it to every turn) or AskAntigravity is an ungated spawn path around it; gateHooksStaged implies a live listener (a failed listener never stages).
+			const gateWanted =
+				resolveGateMode(config.approvals.gateMode, detectPermissionGateExtensions()) !== "off";
+			if (gateWanted && !gateHooksStaged()) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: "Error: the approval gate is required but not staged for this session, so a delegated agy run would bypass it. Restart pi and check /agy doctor; if the problem persists, set approvals.gateMode to off.",
+						},
+					],
+					details: emptyDetails(),
+				};
+			}
 			const requestedModel = (params.model as string | undefined) ?? config.defaultModel;
 			if (typeof params.model === "string" && params.model.trim().startsWith("-")) {
 				return {
@@ -964,7 +983,10 @@ export async function registerAskAntigravityTool(
 				skipPermissions: config.skipPermissions !== false,
 				conversationId: isContinuation ? (rawConvId as string) : null,
 				timeoutMinutes: timeoutMin,
-				addDirs: contextFile ? [askContextDir()] : [],
+				addDirs: [
+					...(contextFile ? [askContextDir()] : []),
+					...(gateWanted ? [bridgeMcpConfigDir()] : []),
+				],
 				extraArgs: extraArgs(),
 				prompt: effectivePrompt,
 			});

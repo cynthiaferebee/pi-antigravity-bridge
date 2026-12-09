@@ -16,10 +16,12 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { frameCarriesUsage } from "./events.js";
+import { HISTORY_URI } from "./history-sync.js";
 import type { AgyUsage } from "../driver-types.js";
 import { redactText } from "../redact.js";
 import { JsonRpcResponseError, JsonRpcSession, JsonRpcTimeoutError } from "./jsonrpc.js";
 import { mergeGateGroupIntoAcpHome } from "../approval-hook.js";
+import { stageLeanAgentInHome } from "../lean-agent.js";
 import { removeStagedAgyHome, stageAgyHome } from "./home.js";
 
 export interface AcpMcpServer {
@@ -51,6 +53,11 @@ export interface AcpConnectionOptions {
 	binArgs?: string[];
 	/** Native agy only: filter per-pid bridges out of inherited global MCP. */
 	isolateHome?: boolean | { geminiHome?: string; parentDir?: string };
+	/** Lean agent mode: stage this agent file into the isolated home and run
+	 *  agy with `--agent <name>`. Undefined = off (the default agent). The
+	 *  file must exist before spawn (an unknown --agent makes session/new
+	 *  hang), so it is staged here, never lazily. */
+	leanAgent?: { name: string; body: string };
 	extraEnv?: Record<string, string>;
 	log: (msg: string, data?: unknown) => void;
 	/** Verified `session/update` payloads (post-suppression). */
@@ -102,6 +109,18 @@ export interface AcpPermissionRequest {
 
 export type AcpPermissionHandler = (req: AcpPermissionRequest) => Promise<string | null | undefined>;
 
+/** Tool identity of a permission request for the log: kind, redacted title,
+ *  toolCallId and field names only (no raw input, so no file contents). */
+function permissionToolIdentity(params: AcpPermissionRequest | undefined): Record<string, string | string[]> {
+	const tc = params?.toolCall;
+	const out: Record<string, string | string[]> = {};
+	if (tc && typeof tc === "object") out.fields = Object.keys(tc);
+	if (typeof tc?.kind === "string") out.kind = tc.kind;
+	if (typeof tc?.title === "string") out.title = redactText(tc.title).slice(0, 200);
+	if (typeof tc?.toolCallId === "string") out.toolCallId = tc.toolCallId;
+	return out;
+}
+
 
 export class AcpConnection {
 	#opts: AcpConnectionOptions;
@@ -118,6 +137,8 @@ export class AcpConnection {
 	#killed = false;
 	#suppressUpdates = false;
 	#updateSessionId: string | null = null;
+	/** Sessions this server process created or loaded and may reuse without session/load (issue #21). */
+	#heldSessions = new Set<string>();
 	agentInfo: Record<string, unknown> | undefined;
 	/** Last known mode/model config echo from set_config_option results. */
 	lastConfigOptions: unknown = undefined;
@@ -170,6 +191,12 @@ export class AcpConnection {
 	async start(): Promise<void> {
 		if (this.#child) return;
 		const args = [...(this.#opts.binArgs ?? [])];
+		// The lean agent file can only be staged into a home we own. Without
+		// isolation --agent would name a file that does not exist, and agy
+		// hangs session/new forever on an unknown agent (fail closed instead).
+		if (this.#opts.leanAgent && !this.#opts.isolateHome) {
+			throw new Error("lean agent mode requires an isolated home (isolateHome)");
+		}
 		if (this.#opts.isolateHome) {
 			this.#stagedHome = stageAgyHome(typeof this.#opts.isolateHome === "object" ? this.#opts.isolateHome : {});
 			// Deliver this session's approval gate group into the staged home:
@@ -182,6 +209,19 @@ export class AcpConnection {
 			} catch (err) {
 				this.#releaseHome();
 				throw err;
+			}
+			if (this.#opts.leanAgent) {
+				try {
+					stageLeanAgentInHome({
+						stagedHome: this.#stagedHome,
+						name: this.#opts.leanAgent.name,
+						body: this.#opts.leanAgent.body,
+						geminiHome: typeof this.#opts.isolateHome === "object" ? this.#opts.isolateHome.geminiHome : undefined,
+					});
+				} catch (err) {
+					this.#releaseHome();
+					throw err;
+				}
 			}
 			args.push("--gemini-dir", this.#stagedHome);
 		}
@@ -292,8 +332,24 @@ export class AcpConnection {
 			throw new Error("ACP session/new returned no sessionId");
 		}
 		this.#updateSessionId = sessionId;
+		this.#heldSessions.add(sessionId);
 		this.lastConfigOptions = result.configOptions;
 		return { sessionId };
+	}
+
+	/** Select a session this process already holds, without session/load.
+	 *  Re-loading a held session restarts agy's update stream, and the old
+	 *  stream's completion signal can land after the next session/prompt and
+	 *  end it early with replayed history (agy 1.5.13, issue #21). */
+	reuseSession(sessionId: string): boolean {
+		if (!this.#heldSessions.has(sessionId)) return false;
+		this.#updateSessionId = sessionId;
+		return true;
+	}
+
+	/** Forget a held session after a failure; the next touch reloads it. */
+	dropSession(sessionId: string): void {
+		this.#heldSessions.delete(sessionId);
 	}
 
 	async loadSession(sessionId: string, cwd: string): Promise<void> {
@@ -308,6 +364,7 @@ export class AcpConnection {
 				this.#sessionOpTimeoutMs(),
 			)) as Record<string, unknown> | undefined;
 			this.lastConfigOptions = result?.configOptions;
+			this.#heldSessions.add(sessionId);
 		} finally {
 			this.updateSuppression = false;
 		}
@@ -330,13 +387,19 @@ export class AcpConnection {
 		images: Array<{ data: string; mimeType: string }> = [],
 		contextBlock?: { uri: string; text: string },
 	): Promise<{ stopReason: string; usage?: AgyUsage }> {
-		// Block order: images, then the embedded-context resource (pi-side
-		// digest), then the text question last (it refers to everything before
+		// Two block orders. Sync replays ship up to megabytes of framed history
+		// as the embedded resource; a trailing request after it was received by
+		// the engine but lost by the model (issue #44), so the request goes
+		// first for history replays. Everything else (digest resources, plain
+		// prompts) keeps the question last (it refers to everything before
 		// it). Shapes per the ACP v1 content-block schema; embeddedContext is
 		// advertised in promptCapabilities (verified run 5).
+		const requestFirst = contextBlock?.uri === HISTORY_URI;
+		const requestBlock: Record<string, unknown> = { type: "text", text };
 		const blocks: Array<Record<string, unknown>> = [
 			...images.map((i) => ({ type: "image", data: i.data, mimeType: i.mimeType })),
 		];
+		if (requestFirst) blocks.push(requestBlock);
 		if (contextBlock) {
 			blocks.push({
 				type: "resource",
@@ -347,7 +410,7 @@ export class AcpConnection {
 				},
 			});
 		}
-		blocks.push({ type: "text", text });
+		if (!requestFirst) blocks.push(requestBlock);
 		const result = (await this.request("session/prompt", {
 			sessionId,
 			prompt: blocks,
@@ -402,12 +465,12 @@ export class AcpConnection {
 		const policy = this.#opts.permissions?.() ?? "deny";
 		if (policy === "auto") {
 			const chosen = (allow ?? options[0])?.optionId;
-			this.#opts.log("permission", { optionId: chosen, policy });
+			this.#opts.log("permission", { optionId: chosen, policy, tool: permissionToolIdentity(params) });
 			return Promise.resolve({ outcome: { outcome: "selected", optionId: chosen } });
 		}
 		const handler = this.#opts.onPermissionRequest;
 		if (!handler) {
-			this.#opts.log("permission", { optionId: denyId, policy });
+			this.#opts.log("permission", { optionId: denyId, policy, tool: permissionToolIdentity(params) });
 			return Promise.resolve(
 				denyId !== undefined
 					? { outcome: { outcome: "selected", optionId: denyId } }
@@ -419,7 +482,7 @@ export class AcpConnection {
 		const memKey = params?.toolCall?.title ? `${params.toolCall.kind ?? ""}|${params.toolCall.title}` : undefined;
 		const remembered = memKey !== undefined ? this.#permissionMemory.get(memKey) : undefined;
 		if (remembered !== undefined && options.some((o) => o.optionId === remembered)) {
-			this.#opts.log("permission", { optionId: remembered, policy: "memory" });
+			this.#opts.log("permission", { optionId: remembered, policy: "memory", tool: permissionToolIdentity(params) });
 			return Promise.resolve({ outcome: { outcome: "selected", optionId: remembered } });
 		}
 		const parkMs = this.#opts.permissionParkMs ?? PERMISSION_PARK_MS;
@@ -433,7 +496,7 @@ export class AcpConnection {
 				settled = true;
 				if (timer) clearTimeout(timer);
 				this.#permissionPending.delete(settleCancel);
-				this.#opts.log("permission", { optionId, policy: why });
+				this.#opts.log("permission", { optionId, policy: why, tool: permissionToolIdentity(params) });
 				// undefined optionId (no reject option on the table) cancels
 				// instead of selecting nothing.
 				resolve(

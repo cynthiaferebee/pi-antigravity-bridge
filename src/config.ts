@@ -14,6 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { normalizeAgyAgentName } from "./agents.js";
+import { writeJsonAtomic } from "./atomic-write.js";
 
 /** pi's agent dir (env override PI_CODING_AGENT_DIR, else ~/.pi/agent); every
  *  bridge-owned path derives from it so isolated or rebranded pi homes keep
@@ -48,8 +49,8 @@ export type Engine = "stream-json" | "acp";
  *  fall back here. Startup checks that the required agy CLI is available. */
 export const DEFAULT_ENGINE: Engine = "acp";
 export type AgyMode = "accept-edits" | "plan";
-export type ThinkingTier = "low" | "medium" | "high";
-export type BridgeTools = "none" | "mcp" | "all";
+export type ThinkingTier = "low" | "medium" | "high" | "xhigh";
+export type BridgeTools = "none" | "mcp" | "all" | "codemode";
 
 /** How ACP turns report token usage while Gate B stands (agy sends none).
  *  "estimate" (default): word-boundary regex over prompt/response/thought
@@ -95,6 +96,18 @@ export interface AcpConfig {
 	 *  recover if the server process itself has a wedged socket.
 	 *  Env AGY_ACP_SESSION_RETRY wins over the file. */
 	sessionRetryOnTimeout: boolean;
+	/** Max characters for ACP context-continuity digests (embeddedContext
+	 *  resource block). Default 24000; valid range 4000..120000 (120k verified
+	 *  by scripts/probe-acp-context.mjs). Raise when sessions keep a large
+	 *  post-compaction tail (e.g. keepRecentTokens >= 40k) so recent turns are
+	 *  not starved after compaction rotation. Env AGY_ACP_DIGEST_MAX_CHARS wins
+	 *  over the file. Stream-json ignores this and keeps its 8k / 25KB cap. */
+	digestMaxChars: number;
+	/** Lean agent mode: spawn the ACP engine with a staged lean agent file
+	 *  (default components excluded) so the model's only tool is the bridge
+	 *  MCP surface. Default false; changing it requires a pi restart (the
+	 *  agent file stages at spawn). Env AGY_ACP_LEAN_AGENT wins over the file. */
+	leanAgent: boolean;
 }
 
 export interface AgyConfig {
@@ -103,6 +116,10 @@ export interface AgyConfig {
 	/** Official-server ACP engine options (used when engine = "acp"). */
 	acp: AcpConfig;
 	mode: AgyMode;
+	/** Fresh-conversation handoff style. "digest" (default) ships the bounded
+	 *  context digest; "sync" ships canonical history checkpoints (ACP only —
+	 *  stream-json keeps the digest path regardless). AGY_HANDOFF=sync opts in. */
+	handoff: "digest" | "sync";
 	/** Fail-closed kill switch for provider turns. ON = every provider turn
 	 *  is refused visibly: the agy CLI has no review-only enforcement on any
 	 *  path (probed 2026-10-07, upstream #1181: plan mode stages a plan and
@@ -140,14 +157,28 @@ export interface AgyConfig {
 	 *  on the installed pi. The notice never repeats; /agy patch-cleanup is
 	 *  always available. */
 	patchCleanupNotified?: boolean;
+	/** Consent record for the stream-json warning modal (google-antigravity/
+	 *  antigravity-cli#1890: the staged prompt rides `--agent`, so turns bill
+	 *  as custom-agent requests; Google weighted those at 4x quota on agy
+	 *  1.5.17 and reverted it server-side on 2026-11-30). The modal is PAUSED
+	 *  (no call site shows it), so this flag is written by nothing today and
+	 *  kept only for the rewire. */
+	streamJsonAcknowledged?: boolean;
+	/** config.json values that were present but unparseable and fell back or
+	 *  failed closed (issue #23). Surfaced by /agy doctor; undefined when
+	 *  every value parsed. Computed per load, never persisted by saveConfig. */
+	parseWarnings?: string[];
 	/** Custom agy agent for stream-json turns (`--agent`, /agy agent).
 	 *  Absent = agy's default agent. ACP turns ignore it (no protocol slot). */
 	agent?: string;
 	/** Which pi tools the MCP bridge exposes to agy: "none" (bridge off),
-	 *  "all" (every registered non-builtin tool incl. other Ask* delegations;
+	 *  "all" (every registered non-core-builtin tool incl. other Ask*
+	 *  delegations; pi 1.x builtin MCP/discovery tools ride the proxied pair on
+	 *  both engines, and ACP declares the seven default builtins directly;
 	 *  default - users expect the bridge working out of the box, and the
 	 *  "mcp" surface serves an empty catalog on installs without
-	 *  pi-mcp-adapter), "mcp" (pi-mcp-adapter tools + skills bridge only). */
+	 *  pi-mcp-adapter), "mcp" (pi-mcp-adapter tools, pi 1.x builtin MCP and
+	 *  tool_search tools + skills bridge only). */
 	bridgeTools: BridgeTools;
 	/** Extra pi tool names that get the long (120s) synchronous escalation
 	 *  window, in addition to delegation-shaped names (subagent_run,
@@ -170,6 +201,11 @@ export interface AgyConfig {
 	 *  message, and a conversation opened mid-session starts without prior
 	 *  pi-side context. */
 	digest: boolean;
+	/** Migration marker (issue #25): set once when a stale persisted
+	 *  digest:false from the pre-default-flip era is upgraded to the ON
+	 *  default. Presence keeps later deliberate `/agy digest off` choices
+	 *  from being re-migrated. */
+	digestMigrated?: boolean;
 	/** Prepend pi's composed system prompt (pi tool guidance + the global
 	 *  agent-dir AGENTS.md and ancestor AGENTS.md/CLAUDE.md) to the FIRST
 	 *  prompt of each fresh agy conversation.
@@ -205,17 +241,12 @@ export interface AgyConfig {
 	 *  round-trip; this covers the rest. Default auto (off until a
 	 *  third-party permission extension is detected). See docs/TODO.md 2.5. */
 	approvals: GateConfig;
-	/** Arm the filesystem background-task watcher after turns that used
-	 *  run_command (WaitMsBeforeAsync). Default true. Set false (or
-	 *  AGY_BACKGROUND_WATCH=0/false/off) to disable all watcher polling and
-	 *  agy-background-task wake messages. Takes effect immediately on next
-	 *  turn and on session_start re-arm. */
-	backgroundWatch: boolean;
 }
 
 const DEFAULTS: AgyConfig = {
 	engine: DEFAULT_ENGINE,
 	mode: "accept-edits",
+	handoff: "digest",
 	readOnly: false,
 	skipPermissions: true,
 	defaultModel: "gemini-4-hydrogen",
@@ -228,22 +259,49 @@ const DEFAULTS: AgyConfig = {
 	turnTimeoutMin: 0, // placeholder: the real default is resolved per loadConfig call (defaultTurnTimeoutMin)
 	inactivityTimeoutMin: 5,
 	approvals: { gateMode: "auto", mode: "ask" },
-	backgroundWatch: true,
 	acp: {
 		usageEstimate: "estimate",
 		sessionTimeoutMs: 20_000,
 		sessionRetryOnTimeout: false,
+		digestMaxChars: 24_000,
+		leanAgent: false,
 	},
 };
 
 const MIN_ACP_SESSION_TIMEOUT_MS = 1_000;
 const MAX_ACP_SESSION_TIMEOUT_MS = 300_000;
 
+// issue #41, patch by @pechhe: 120k is the probe-verified extremity-recall
+// ceiling (scripts/probe-acp-context.mjs); below the floor the digest clamps
+// to summary-head-only.
+export const DEFAULT_ACP_DIGEST_MAX_CHARS = 24_000;
+export const MIN_ACP_DIGEST_MAX_CHARS = 4_000;
+export const MAX_ACP_DIGEST_MAX_CHARS = 120_000;
+
 function parseSessionTimeoutMs(raw: unknown, fallback: number): number {
 	if (raw === undefined || raw === null || String(raw).trim() === "") return fallback;
 	const n = typeof raw === "number" ? raw : Number(String(raw).trim());
 	if (!Number.isSafeInteger(n)) return fallback;
 	return n >= MIN_ACP_SESSION_TIMEOUT_MS && n <= MAX_ACP_SESSION_TIMEOUT_MS ? n : fallback;
+}
+
+function parseAcpDigestMaxChars(
+	raw: unknown,
+	fallback: number,
+	label?: string,
+	warnings?: string[],
+): number {
+	if (raw === undefined || raw === null || (typeof raw === "string" && raw.trim() === "")) return fallback;
+	const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw.trim()) : Number.NaN;
+	if (Number.isSafeInteger(n) && n >= MIN_ACP_DIGEST_MAX_CHARS && n <= MAX_ACP_DIGEST_MAX_CHARS) {
+		return n;
+	}
+	if (label && warnings) {
+		warnings.push(
+			`${label}: ${JSON.stringify(raw)} is not an integer in ${MIN_ACP_DIGEST_MAX_CHARS}..${MAX_ACP_DIGEST_MAX_CHARS}; using default ${fallback}`,
+		);
+	}
+	return fallback;
 }
 
 /** Hard ceiling for a free-typed turn cap: one day, in minutes. */
@@ -266,6 +324,60 @@ export function parseCapMinutes(raw: string | number | undefined, fallback: numb
 	if (!Number.isFinite(n)) return fallback;
 	if (n === 0) return 0;
 	return n >= 1 && n <= MAX_TURN_CAP_MIN ? n : fallback;
+}
+
+/** Boolean spellings shared by the AGY_* env grammar and config.json (issue
+ *  #23): the /agy UI's on/off vocabulary plus the JSON literals and digits. */
+const BOOLISH_TRUE = new Set(["1", "true", "on"]);
+const BOOLISH_FALSE = new Set(["0", "false", "off"]);
+
+/** The literal boolean grammar shared by parseBoolish, parseReadOnlyValue,
+ *  and saveConfig's pass-through: JSON booleans, the /agy vocabulary as
+ *  strings (case/whitespace tolerated), and the JSON numbers 0/1. Returns
+ *  undefined for anything outside the grammar. */
+function parseBoolishLiteral(raw: unknown): boolean | undefined {
+	if (typeof raw === "boolean") return raw;
+	if (raw === 0 || raw === 1) return raw === 1;
+	if (typeof raw === "string") {
+		const v = raw.trim().toLowerCase();
+		if (BOOLISH_TRUE.has(v)) return true;
+		if (BOOLISH_FALSE.has(v)) return false;
+	}
+	return undefined;
+}
+
+/** Parse a config.json boolean that a hand editor may have written as a
+ *  string ("off", "false", "0" - the README and /agy vocabulary) or as the
+ *  JSON numbers 0/1. Present but unparseable values fall back to the given
+ *  default and warn; the silence is what made issue #23 invisible. */
+function parseBoolish(raw: unknown, label: string, fallback: boolean, warnings: string[]): boolean {
+	const v = parseBoolishLiteral(raw);
+	if (v !== undefined) return v;
+	if (raw === undefined || raw === null) return fallback;
+	warnings.push(`${label}: ${JSON.stringify(raw)} is not a recognized boolean (true/false, on/off, 1/0); using default ${fallback}`);
+	return fallback;
+}
+
+/** File-path readOnly parse: the AGY_READONLY env grammar mirrored (issue
+ *  #23). Explicit blanks and spelled-out falsities are OFF, every other
+ *  present value counts as ON so a typo can never disable the safety knob. */
+function parseReadOnlyValue(raw: unknown, warnings: string[]): boolean {
+	const failClosed = (rawValue: unknown): boolean => {
+		warnings.push(`readOnly: ${JSON.stringify(rawValue)} is not a recognized boolean (true/false, on/off, 1/0); failing closed to true`);
+		return true;
+	};
+	const v = parseBoolishLiteral(raw);
+	if (v !== undefined) return v;
+	if (typeof raw === "string" && raw === "") return false;
+	if (raw === undefined || raw === null) return DEFAULTS.readOnly;
+	return failClosed(raw);
+}
+
+/** One-line startup/doctor summary for unparseable config values (issue
+ *  #23). The toast points at /agy doctor because the per-value detail
+ *  (label, raw value, fallback) lives in the parseWarnings row list. */
+export function configWarningsMessage(warnings: string[]): string {
+	return `config.json: ${warnings.length} unparseable value${warnings.length === 1 ? "" : "s"} fell back to defaults (readOnly fails closed); run /agy doctor for details.`;
 }
 
 /** Read the raw config file (no defaults, no env). Shared by loadConfig and
@@ -292,15 +404,30 @@ export function removeLegacyAcpBin(configFile: string = configPath()): boolean {
 	const acp = file.acp as Record<string, unknown>;
 	if (!("bin" in acp)) return false;
 	delete acp.bin;
-	// Rename would replace a dotfiles-managed symlink with a regular file;
-	// write through the resolved target so the link survives.
-	writeConfigJson(fs.realpathSync(configFile), file);
+	writeJsonAtomic(configFile, file);
 	return true;
+}
+
+/** One-time handoff for upgraders from the digest-off default era (issue
+ *  #25): pre-flip saves baked digest:false into config.json as a bare
+ *  default, and silently keeping it makes mid-session handoffs lose
+ *  history. Runs at session_start (loadConfig stays side-effect free);
+ *  AGY_DIGEST env wins; the marker key keeps a deliberate post-migration
+ *  `/agy digest off` from being flipped back. Returns whether a stale
+ *  false was rewritten (caller warns once). */
+export function migrateStaleDigestDefault(configFile: string = configPath()): { migrated: boolean } {
+	const file = readConfigFile(configFile);
+	if (process.env.AGY_DIGEST !== undefined) return { migrated: false };
+	if (file.digestMigrated) return { migrated: false };
+	if (file.digest !== false) return { migrated: false };
+	saveConfig({ digest: true, digestMigrated: true }, configFile);
+	return { migrated: true };
 }
 
 /** Load config merged over defaults. Env vars override the file when set. */
 export function loadConfig(configFile: string = configPath()): AgyConfig {
 	let file: Partial<AgyConfig> = readConfigFile(configFile);
+	const parseWarnings: string[] = [];
 
 	// Env overrides file (matches the skipPermissions pattern).
 	// The naive OR `env === "plan" || file.mode === "plan"` would ignore an
@@ -326,11 +453,17 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 				? "plan"
 				: "accept-edits";
 
+	const handoffRaw = (process.env.AGY_HANDOFF ?? file.handoff ?? DEFAULTS.handoff).toString().toLowerCase();
+	const handoff: "digest" | "sync" = handoffRaw === "sync" ? "sync" : handoffRaw === "digest" ? "digest" : (() => {
+		parseWarnings.push(`handoff: ${String(handoffRaw)} is not digest|sync; using ${DEFAULTS.handoff}`);
+		return DEFAULTS.handoff;
+	})();
+
 	const envPerm = process.env.AGY_SKIP_PERMISSIONS;
 	const skipPermissions =
 		envPerm !== undefined
 			? envPerm === "1" || envPerm.toLowerCase() === "true"
-			: file.skipPermissions ?? DEFAULTS.skipPermissions;
+			: parseBoolish(file.skipPermissions, "skipPermissions", DEFAULTS.skipPermissions, parseWarnings);
 
 	const envReadOnly = process.env.AGY_READONLY;
 	// Fail-closed parse for a safety knob: empty string means the user
@@ -341,7 +474,7 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 			? envReadOnly === ""
 				? false
 				: !["0", "false", "off"].includes(envReadOnly.trim().toLowerCase())
-			: file.readOnly ?? DEFAULTS.readOnly;
+			: parseReadOnlyValue(file.readOnly, parseWarnings);
 
 	const defaultModelRaw =
 		process.env.AGY_DEFAULT_MODEL ?? file.defaultModel ?? DEFAULTS.defaultModel;
@@ -349,23 +482,26 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 		typeof defaultModelRaw === "string" ? defaultModelRaw.trim() || DEFAULTS.defaultModel : DEFAULTS.defaultModel;
 
 	const envThink = process.env.AGY_DEFAULT_THINKING;
-	const thinkRaw = (envThink ?? file.defaultThinking ?? DEFAULTS.defaultThinking).toLowerCase();
+	const thinkRaw = String(envThink ?? file.defaultThinking ?? DEFAULTS.defaultThinking).toLowerCase();
 	const defaultThinking: ThinkingTier =
-		thinkRaw === "low" || thinkRaw === "high" ? thinkRaw : "medium";
+		thinkRaw === "low" || thinkRaw === "high" || thinkRaw === "xhigh" ? thinkRaw : "medium";
 
 	const askTool = process.env.AGY_ASK_TOOL !== undefined
 		? ["1", "true", "on"].includes(process.env.AGY_ASK_TOOL.toLowerCase())
-		: file.askTool ?? DEFAULTS.askTool;
+		: parseBoolish(file.askTool, "askTool", DEFAULTS.askTool, parseWarnings);
 
 	const webTools = process.env.AGY_WEB_TOOLS !== undefined
 		? ["1", "true", "on"].includes(process.env.AGY_WEB_TOOLS.toLowerCase())
-		: file.webTools ?? DEFAULTS.webTools;
+		: parseBoolish(file.webTools, "webTools", DEFAULTS.webTools, parseWarnings);
 
-	const bridgeRaw = (process.env.AGY_BRIDGE_TOOLS ?? file.bridgeTools ?? DEFAULTS.bridgeTools).toLowerCase();
+	const bridgeRaw = String(process.env.AGY_BRIDGE_TOOLS ?? file.bridgeTools ?? DEFAULTS.bridgeTools).toLowerCase();
 	const bridgeTools: BridgeTools =
-		bridgeRaw === "none" || bridgeRaw === "all" || bridgeRaw === "mcp"
+		bridgeRaw === "none" || bridgeRaw === "all" || bridgeRaw === "mcp" || bridgeRaw === "codemode"
 			? bridgeRaw
-			: DEFAULTS.bridgeTools;
+			: (() => {
+				parseWarnings.push(`bridgeTools: ${bridgeRaw} is not all|mcp|codemode|none; using ${DEFAULTS.bridgeTools}`);
+				return DEFAULTS.bridgeTools;
+			})();
 
 	// Extra long-window tool names for the bridge escalation (issue #6).
 	// Comma-separated in the env; junk entries and junk shapes are dropped,
@@ -383,12 +519,12 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 
 	const digest = process.env.AGY_DIGEST !== undefined
 		? ["1", "true", "on"].includes(process.env.AGY_DIGEST.toLowerCase())
-		: file.digest ?? true;
+		: parseBoolish(file.digest, "digest", DEFAULTS.digest, parseWarnings);
 
 	const envSys = process.env.AGY_SYSTEM_PROMPT;
 	const systemPrompt = envSys !== undefined
 		? ["1", "true", "on"].includes(envSys.toLowerCase())
-		: file.systemPrompt ?? DEFAULTS.systemPrompt;
+		: parseBoolish(file.systemPrompt, "systemPrompt", DEFAULTS.systemPrompt, parseWarnings);
 
 	// Turn caps, minutes. Env wins over the file (same pattern as mode).
 	const turnTimeoutMin = parseCapMinutes(
@@ -402,12 +538,12 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 
 	// Approval gate (docs/TODO.md 2.5). Unknown values fall back to "auto"
 	// so a typo can never silently force the gate on.
-	const gateRaw = (process.env.AGY_APPROVALS ?? file.approvals?.gateMode ?? DEFAULTS.approvals.gateMode).toLowerCase();
+	const gateRaw = String(process.env.AGY_APPROVALS ?? file.approvals?.gateMode ?? DEFAULTS.approvals.gateMode).toLowerCase();
 	const gateMode: GateMode =
 		gateRaw === "shadow" || gateRaw === "dedicated" || gateRaw === "off"
 			? gateRaw
 			: "auto";
-	const askRaw = (process.env.AGY_APPROVALS_MODE ?? file.approvals?.mode ?? DEFAULTS.approvals.mode).toLowerCase();
+	const askRaw = String(process.env.AGY_APPROVALS_MODE ?? file.approvals?.mode ?? DEFAULTS.approvals.mode).toLowerCase();
 	const gateAskMode: GateAskMode =
 		askRaw === "allow" || askRaw === "deny"
 			? askRaw
@@ -428,27 +564,34 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 	const envSessionRetry = process.env.AGY_ACP_SESSION_RETRY;
 	const sessionRetryOnTimeout = envSessionRetry !== undefined
 		? ["1", "true", "on"].includes(envSessionRetry.toLowerCase())
-		: fileAcp.sessionRetryOnTimeout === true;
-	const acp: AcpConfig = { usageEstimate, sessionTimeoutMs, sessionRetryOnTimeout };
+		: parseBoolish(fileAcp.sessionRetryOnTimeout, "acp.sessionRetryOnTimeout", DEFAULTS.acp.sessionRetryOnTimeout, parseWarnings);
+	const envDigestMax = process.env.AGY_ACP_DIGEST_MAX_CHARS;
+	const digestMaxChars =
+		envDigestMax !== undefined
+			? parseAcpDigestMaxChars(envDigestMax, DEFAULTS.acp.digestMaxChars, "AGY_ACP_DIGEST_MAX_CHARS", parseWarnings)
+			: parseAcpDigestMaxChars(fileAcp.digestMaxChars, DEFAULTS.acp.digestMaxChars, "acp.digestMaxChars", parseWarnings);
+	const envLeanRaw = process.env.AGY_ACP_LEAN_AGENT;
+	const leanAgent =
+		envLeanRaw === undefined
+			? parseBoolish(fileAcp.leanAgent, "acp.leanAgent", DEFAULTS.acp.leanAgent, parseWarnings)
+			: (parseBoolishLiteral(envLeanRaw) ?? (() => {
+				// Issue #23 convention: junk falls back to the default AND warns.
+				parseWarnings.push(`AGY_ACP_LEAN_AGENT: ${JSON.stringify(envLeanRaw)} is not a recognized boolean (true/false, on/off, 1/0); using default ${DEFAULTS.acp.leanAgent}`);
+				return DEFAULTS.acp.leanAgent;
+			})());
+	const acp: AcpConfig = { usageEstimate, sessionTimeoutMs, sessionRetryOnTimeout, digestMaxChars, leanAgent };
 
 	// Custom agent for stream-json turns (--agent). Env wins over the file
 	// (same pattern as mode). Normalized (trim/cap/control-strip); an empty
 	// result means agy's default agent.
-	const agent = normalizeAgyAgentName(process.env.AGY_AGENT ?? file.agent);
-
-	const envBgWatch = process.env.AGY_BACKGROUND_WATCH;
-	const backgroundWatch = envBgWatch !== undefined
-		? ["1", "true", "on"].includes(envBgWatch.trim().toLowerCase())
-		: typeof file.backgroundWatch === "boolean"
-			? file.backgroundWatch
-			: typeof file.backgroundWatch === "string"
-				? ["1", "true", "on"].includes((file.backgroundWatch as string).trim().toLowerCase())
-				: DEFAULTS.backgroundWatch;
+	const agentRaw: unknown = process.env.AGY_AGENT ?? file.agent;
+	const agent = normalizeAgyAgentName(typeof agentRaw === "string" ? agentRaw : undefined);
 
 	return {
 		engine,
 		acp,
 		mode,
+		handoff,
 		readOnly,
 		skipPermissions,
 		defaultModel,
@@ -463,8 +606,9 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 		inactivityTimeoutMin,
 		agent,
 		approvals: { gateMode, mode: gateAskMode },
-		backgroundWatch,
 		patchCleanupNotified: file.patchCleanupNotified === true,
+		streamJsonAcknowledged: file.streamJsonAcknowledged === true,
+		parseWarnings: parseWarnings.length > 0 ? parseWarnings : undefined,
 	};
 }
 
@@ -476,31 +620,13 @@ function narrowEngine(raw: string): Engine {
 	return raw === "acp" || raw === "stream-json" ? raw : DEFAULT_ENGINE;
 }
 
-/** Atomic JSON write (temp + rename, 0600) shared by every config writer. */
-function writeConfigJson(configPath: string, value: unknown): void {
-	const dir = path.dirname(configPath);
-	fs.mkdirSync(dir, { recursive: true });
-	const tmp = `${configPath}.${process.pid}.tmp`;
-	try {
-		fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
-		fs.renameSync(tmp, configPath);
-	} catch (err) {
-		try {
-			fs.unlinkSync(tmp);
-		} catch {
-			/* nothing to clean */
-		}
-		throw err;
-	}
-}
-
 /** Atomically persist a config patch (temp + rename). Merges onto the RAW
  *  FILE values, never loadConfig(): env overrides must not be baked into the
  *  file (AGY_READONLY=1 in the env would otherwise persist readOnly: true to
  *  disk on any unrelated save, outliving the env var). Nested objects are
  *  re-normalized to their known keys: a raw passthrough would resurrect
  *  legacy keys (acp.permissions) that loadConfig normalization drops. */
-export type ConfigPatch = Partial<Omit<AgyConfig, "acp">> & { acp?: Partial<AcpConfig> };
+export type ConfigPatch = Partial<Omit<AgyConfig, "acp" | "parseWarnings">> & { acp?: Partial<AcpConfig> };
 
 export function saveConfig(patch: ConfigPatch, configFile: string = configPath()): AgyConfig {
 	const file = readConfigFile(configFile);
@@ -523,10 +649,30 @@ export function saveConfig(patch: ConfigPatch, configFile: string = configPath()
 			patchAcp?.sessionTimeoutMs ?? fileAcp.sessionTimeoutMs,
 			DEFAULTS.acp.sessionTimeoutMs,
 		),
-		sessionRetryOnTimeout: patchAcp?.sessionRetryOnTimeout ?? (fileAcp.sessionRetryOnTimeout === true),
+		// Silent literal-grammar pass-through (saveConfig has no warning
+		// channel; loadConfig already reports junk at startup / /agy doctor).
+		sessionRetryOnTimeout:
+			patchAcp?.sessionRetryOnTimeout
+				?? parseBoolishLiteral(fileAcp.sessionRetryOnTimeout)
+				?? DEFAULTS.acp.sessionRetryOnTimeout,
+		digestMaxChars: parseAcpDigestMaxChars(
+			patchAcp?.digestMaxChars ?? fileAcp.digestMaxChars,
+			DEFAULTS.acp.digestMaxChars,
+		),
+		leanAgent:
+			patchAcp?.leanAgent
+				?? parseBoolishLiteral(fileAcp.leanAgent)
+				?? DEFAULTS.acp.leanAgent,
 	};
-	const next: AgyConfig = {
-		...DEFAULTS,
+	// The DEFAULTS 0 is a load-time placeholder (defaultTurnTimeoutMin resolves
+	// per TTY state); persisting it would flip absence into "cap disabled"
+	// (parseCapMinutes reads 0 as off) on the next load.
+	const { turnTimeoutMin: _placeholder, ...defaultsOnDisk } = DEFAULTS;
+	// On-disk shape, not AgyConfig: turnTimeoutMin is written only when the
+	// file or the patch carries it, and a blanket cast would drop checking
+	// for every other key in the literal.
+	const next: Omit<AgyConfig, "turnTimeoutMin"> & Partial<Pick<AgyConfig, "turnTimeoutMin">> = {
+		...defaultsOnDisk,
 		...file,
 		...(file.approvals !== undefined
 			? { approvals: { gateMode: fileApprovals.gateMode ?? DEFAULTS.approvals.gateMode, mode: fileApprovals.mode ?? DEFAULTS.approvals.mode } }
@@ -534,7 +680,9 @@ export function saveConfig(patch: ConfigPatch, configFile: string = configPath()
 		...restPatch,
 		acp: mergedAcp,
 		engine: narrowEngine(String(persistedEngine).toLowerCase()),
+		// Computed per load; a raw file spread must never persist it.
+		parseWarnings: undefined,
 	};
-	writeConfigJson(configFile, next);
-	return next;
+	writeJsonAtomic(configFile, next);
+	return next as AgyConfig;
 }

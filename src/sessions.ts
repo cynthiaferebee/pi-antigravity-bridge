@@ -11,6 +11,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { bridgeDir } from "./config.js";
+import { narrowSessionSync, type SessionSyncState } from "./history-sync.js";
 
 function defaultStorePath(): string {
 	return path.join(bridgeDir(), "sessions.json");
@@ -35,6 +36,19 @@ export interface AgySession {
 	 *  builder neither re-injects that summary nor restarts its window on
 	 *  it. Optional/absent when no compaction existed at write time. */
 	digestSummaryId?: string;
+	/** SHA-256 of the pi system prompt last delivered to this conversation,
+	 *  fresh block or update (issue #45). Absent on records predating the
+	 *  field: the provider adopts the current prompt as the baseline instead
+	 *  of re-shipping the block to every existing conversation. */
+	systemPromptHash?: string;
+	/** How many system prompt update blocks this conversation has accepted.
+	 *  Gates the per-conversation update cap (prompt churn guard). */
+	systemPromptUpdates?: number;
+	/** History-sync protocol journal (handoff = "sync"). Absent on digest
+	 *  records and on records predating the sync mode. Zeroed digest
+	 *  watermark fields accompany it (the sync persist contract), so a
+	 *  later flip back to digest re-offers the backlog once, safely. */
+	sync?: SessionSyncState;
 }
 
 type StoreMap = Record<string, AgySession>;
@@ -56,12 +70,21 @@ function narrowStoreMap(parsed: unknown): StoreMap {
 		const mc = (value as { lastMessageCount?: unknown }).lastMessageCount;
 		const db = (value as { digestBoundary?: unknown }).digestBoundary;
 		const dci = (value as { digestSummaryId?: unknown }).digestSummaryId;
+		const sph = (value as { systemPromptHash?: unknown }).systemPromptHash;
+		const spu = (value as { systemPromptUpdates?: unknown }).systemPromptUpdates;
+		// Malformed sync journals narrow to an invalid-sync-state marker
+		// (never throws; self-heals via a named rebuild), so the field is
+		// kept but flagged.
+		const sync = narrowSessionSync((value as { sync?: unknown }).sync);
 		clean[key] = {
 			conversationId,
 			lastStepIdx: typeof idx === "number" && Number.isFinite(idx) ? idx : -1,
 			lastMessageCount: typeof mc === "number" && Number.isFinite(mc) ? mc : 0,
 			...(typeof db === "string" ? { digestBoundary: db } : {}),
 			...(typeof dci === "string" ? { digestSummaryId: dci } : {}),
+			...(typeof sph === "string" ? { systemPromptHash: sph } : {}),
+			...(typeof spu === "number" && Number.isFinite(spu) ? { systemPromptUpdates: spu } : {}),
+			...(sync ? { sync } : {}),
 		};
 	}
 	return clean;
@@ -105,6 +128,9 @@ export class SessionStore {
 			lastMessageCount: s.lastMessageCount ?? 0,
 			...(s.digestBoundary !== undefined ? { digestBoundary: s.digestBoundary } : {}),
 			...(s.digestSummaryId !== undefined ? { digestSummaryId: s.digestSummaryId } : {}),
+			...(s.systemPromptHash !== undefined ? { systemPromptHash: s.systemPromptHash } : {}),
+			...(s.systemPromptUpdates !== undefined ? { systemPromptUpdates: s.systemPromptUpdates } : {}),
+			...(s.sync !== undefined ? { sync: structuredClone(s.sync) } : {}),
 		};
 	}
 
@@ -190,13 +216,19 @@ export class SessionStore {
 			});
 	}
 
+	/** Resolve once every queued write (set, delete, clear) has reached disk,
+	 *  including writes queued while waiting. Never rejects: failed writes are
+	 *  already swallowed by the chain. */
+	async flush(): Promise<void> {
+		let pending: Promise<void>;
+		do {
+			pending = this.writeChain;
+			await pending;
+		} while (pending !== this.writeChain);
+	}
+
 	/** Count persisted session bindings (for status display). */
 	get size(): number {
 		return Object.keys(this.cache).length;
-	}
-
-	/** Wait for all queued disk writes to settle (used in tests). */
-	flush(): Promise<void> {
-		return this.writeChain;
 	}
 }

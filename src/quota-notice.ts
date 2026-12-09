@@ -17,8 +17,10 @@ export interface QuotaNotice {
 
 // Anchored at the start and length-capped so only a notice-shaped
 // (near-)whole response reclassifies; a long answer that merely discusses
-// quota must never match.
-const NOTICE_PATTERN = /^\s*(?:⚠\s*)?(?:[a-z]+\s+)?quota\s+(?:reached|exhausted|exceeded|limit reached)/i;
+// quota must never match. The optional prefix word may be hyphenated
+// ("Third-party quota reached", issue #39) but stays letter-initial, so a
+// leading dash cannot open it.
+const NOTICE_PATTERN = /^\s*(?:⚠\s*)?(?:[a-z][a-z-]*\s+)?quota\s+(?:reached|exhausted|exceeded|limit reached)/i;
 const RESET_PATTERN = /resets?\s+in\s+((?:\d+h)?(?:\d+m)?(?:\d+s))/i;
 const NOTICE_MAX_CHARS = 400;
 
@@ -31,6 +33,19 @@ export function detectQuotaNotice(response: string): QuotaNotice | undefined {
 	if (!NOTICE_PATTERN.test(trimmed)) return undefined;
 	const resetsIn = RESET_PATTERN.exec(trimmed)?.[1];
 	return resetsIn ? { resetsIn } : {};
+}
+
+// Signature shared by every known agy copy (Individual, Third-party). Only
+// this stricter form may reclassify a turn that ran thought/tool activity,
+// where a loose "quota reached" sentence is far likelier to be real prose.
+const STRICT_SIGNATURE = /upgrade your subscription to increase your limits/i;
+
+/** Strict variant of detectQuotaNotice: same shape gate plus the agy notice
+ *  signature. Used for turns with thought/tool activity. */
+export function detectStrictQuotaNotice(response: string): QuotaNotice | undefined {
+	const notice = detectQuotaNotice(response);
+	if (!notice) return undefined;
+	return STRICT_SIGNATURE.test(response) ? notice : undefined;
 }
 
 /** Retryable-classified pi errorMessage for a detected notice. */

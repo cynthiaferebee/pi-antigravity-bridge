@@ -1,7 +1,7 @@
 {
   "name": "@estebanforge/pi-antigravity-bridge",
-  "version": "1.12.1-local.5",
-  "description": "Local patched fork of @estebanforge/pi-antigravity-bridge 1.12.1 (backgroundWatch toggle, single-turn usage normalization, session_compact unbind, /agy compact + ACP auto-compaction + compact-resume hook, builtin MCP/codemode bridging).",
+  "version": "1.21.1",
+  "description": "Gemini provider for Pi on the Antigravity ACP server (official Google ACP) or the stream-json agy CLI. Use antigravity/* models in Pi. Full /model picker support. Models runs Pi's tools. ToS safe to use.",
   "keywords": [
     "pi-package",
     "pi-extension",
@@ -54,7 +54,7 @@
     }
   },
   "dependencies": {
-    "@estebanforge/pi-ask-shared": "^0.1.6",
+    "@estebanforge/pi-ask-shared": "^0.1.7",
     "@estebanforge/pi-tui-dialogs": "^0.1.3",
     "@modelcontextprotocol/sdk": "^1.31.0"
   }

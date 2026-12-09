@@ -25,7 +25,6 @@ import type { AcpPermissionHandler } from "./connection.js";
 import { JsonRpcTimeoutError } from "./jsonrpc.js";
 import { KNOWN_STOP_REASONS, mapStopReason, mapUpdate, TextAccumulator, type AcpEditDiff } from "./events.js";
 import { redactText } from "../redact.js";
-import { contextCorrectedUsage } from "../stream-events.js";
 import { estimateTokens, synthesizeUsage } from "./usage-estimate.js";
 import type {
 	AgyUsage,
@@ -47,6 +46,11 @@ export interface AcpDriverOptions {
 	binArgs?: string[] | (() => string[]);
 	/** Native agy only: isolate inherited global MCP from other pi sessions. */
 	isolateHome?: boolean;
+	/** Lean agent mode, resolved once per spawn. When defined, the connection
+	 *  stages the agent file into the isolated home and `--agent <name>` is
+	 *  appended to the spawned argv. Undefined = off. Resolving HERE (not in
+	 *  binArgs) keeps the agent name and body from one config read. */
+	leanAgent?: () => { name: string; body: string } | undefined;
 	extraEnv?: Record<string, string>;
 	/** Bridge registration for session/new AND session/load. */
 	mcpServers?: () => AcpMcpServer[];
@@ -60,10 +64,14 @@ export interface AcpDriverOptions {
 	onPermissionRequest?: AcpPermissionHandler;
 	/** Park budget for one permission dialog (tests shrink it). */
 	permissionParkMs?: number;
-	/** Standing policy consulted when the turn is not skipPermissions:
-	 *  "auto" answers the first allow option synchronously, "deny" consults
-	 *  the human handler or fail-closes. Default deny. */
+	/** Standing policy consulted when the turn is not skipPermissions, or
+	 *  skipPermissions is overridden by gateActive: "auto" answers the first
+	 *  allow option synchronously, "deny" consults the human handler or
+	 *  fail-closes. Default deny. */
 	permissionPolicy?: () => "auto" | "deny";
+	/** True while the approval gate is staged: staged hooks do not stop
+	 *  agy's own request_permission path, so skipPermissions must not bypass it. */
+	gateActive?: () => boolean;
 	/** Timeout in ms for session/new, session/load, set_config_option, and
 	 *  session/close. Defaults to AcpConnection's 20000ms. */
 	sessionOpTimeoutMs?: number | (() => number);
@@ -290,16 +298,25 @@ export class AcpDriver implements TurnDriver {
 	}
 
 	async #executeTurn(turn: ActiveTurn): Promise<void> {
-		const request = turn.request;
+		// Reassigned when a load failure applies the request's fresh-mode
+		// fallback (issue #25): everything after session setup must read the
+		// swapped variant.
+		let request = turn.request;
 		const conn = await this.#ensureConnection(request);
+		let reused = false;
 
 		// Session: load (resume) or create. Load failures fall back to a fresh
 		// session — a missing conversation must not fail the turn (9.4).
 		try {
 			if (request.conversationId) {
-				this.#log("session-load", { sessionId: request.conversationId });
-				this.#stats.sessionsLoaded += 1;
-				await conn.loadSession(request.conversationId, request.cwd);
+				if (conn.reuseSession(request.conversationId)) {
+					reused = true;
+					this.#log("session-reuse", { sessionId: request.conversationId });
+				} else {
+					this.#log("session-load", { sessionId: request.conversationId });
+					this.#stats.sessionsLoaded += 1;
+					await conn.loadSession(request.conversationId, request.cwd);
+				}
 				turn.sessionId = request.conversationId;
 			} else {
 				const created = await this.#newSessionWithOptionalRetry(conn, turn);
@@ -323,6 +340,16 @@ export class AcpDriver implements TurnDriver {
 					sessionId: request.conversationId,
 					message: err instanceof Error ? err.message : String(err),
 				});
+				// Sync hook BEFORE the fresh creation: the provider invalidates
+				// and re-prepares without an orphaned session (a hook failure
+				// after newSession would strand the created conversation).
+				let rebuild: { prompt: string; contextBlock?: { uri: string; text: string }; images?: Array<{ data: string; mimeType: string }> } | undefined;
+				try {
+					rebuild = request.onSessionLoadFailed?.({ sessionId: request.conversationId, error: err }) || undefined;
+				} catch (hookErr) {
+					this.#failTurn(turn, `ACP session-load hook failed: ${describe(hookErr)}`);
+					return;
+				}
 				try {
 					const created = await conn.newSession(request.cwd);
 					turn.sessionId = created.sessionId;
@@ -331,6 +358,26 @@ export class AcpDriver implements TurnDriver {
 					this.#failTurn(turn, `ACP session failed: ${describe(err2)}`);
 					return;
 				}
+				if (rebuild) {
+					// The recreated conversation holds nothing: swap in the sync
+					// rebuild input — a fresh conversation needs the full history
+					// block and the complete image set.
+					this.#log("session-load-fallback-applied", { sessionId: request.conversationId, source: "sync-rebuild" });
+					request = {
+						...request,
+						prompt: rebuild.prompt,
+						contextBlock: rebuild.contextBlock,
+						...(rebuild.images ? { images: rebuild.images } : {}),
+					};
+					turn.request = request;
+				} else if (request.fallback) {
+					// Digest mode: swap in the as-if-fresh variant the provider
+					// prebuilt (system prompt + full bound:false digest) instead
+					// of shipping the bound-mode prompt blind.
+					this.#log("session-load-fallback-applied", { sessionId: request.conversationId, source: "digest-fallback" });
+					request = { ...request, prompt: request.fallback.prompt, contextBlock: request.fallback.contextBlock };
+					turn.request = request;
+				}
 			} else {
 				this.#failTurn(turn, `ACP session failed: ${describe(err)}`);
 				return;
@@ -338,20 +385,26 @@ export class AcpDriver implements TurnDriver {
 		}
 		if (turn.closed) return;
 
+		// Binding hook before config apply: the provider persists the binding
+		// before model config/prompt, so a later failure cannot leave state
+		// that claims a session the transport never confirmed. fresh compares
+		// ids, not request.conversationId: a load-failure fresh session must
+		// report fresh despite the stale request id.
+		try {
+			await request.onSessionBound?.({ sessionId: turn.sessionId, reused, fresh: turn.sessionId !== request.conversationId });
+		} catch (err) {
+			this.#failTurn(turn, `ACP session-bound hook failed: ${describe(err)}`);
+			return;
+		}
+
 		// Config: model + mode. Model failure fails the turn (wrong-model turns
 		// are a parity break); mode failure is best-effort (auto policy makes
 		// the modes converge anyway).
 		try {
-			await conn.setConfigOption(turn.sessionId, "model", request.model);
-			if (request.effort) await conn.setConfigOption(turn.sessionId, "thought_level", request.effort);
+			await this.#sessionStep(conn, turn, reused, () => this.#applyTurnConfig(conn, turn));
 		} catch (err) {
 			this.#failTurn(turn, `ACP model selection failed: ${describe(err)}`);
 			return;
-		}
-		try {
-			await conn.setConfigOption(turn.sessionId, "mode", acpMode(request.mode, request.skipPermissions));
-		} catch (err) {
-			this.#log("mode-apply-failed", { message: describe(err) });
 		}
 		if (turn.closed) return;
 
@@ -365,8 +418,23 @@ export class AcpDriver implements TurnDriver {
 		// Prompt. Updates stream through the connection's onUpdate callback.
 		try {
 			// Nothing to cancel before the prompt RPC exists; see promptStarted.
+			// attempted stamps only after the write-ahead hook passed: a hook
+			// failure means the prompt never went out (unconfirmed, not unknown).
+			try {
+				await request.onBeforePrompt?.({ sessionId: turn.sessionId });
+			} catch (err) {
+				this.#failTurn(turn, `ACP before-prompt hook failed: ${describe(err)}`);
+				return;
+			}
 			turn.promptStarted = true;
-			const result = await conn.prompt(turn.sessionId, request.prompt, request.images, request.contextBlock);
+			const result = await this.#sessionStep(
+				conn,
+				turn,
+				reused,
+				() => conn.prompt(turn.sessionId, request.prompt, request.images, request.contextBlock),
+				// A load does not preserve config; re-apply before re-prompting.
+				() => this.#applyTurnConfig(conn, turn),
+			);
 			if (turn.closed) return;
 			turn.sawResult = true;
 			// Exact PromptResponse.usage supersedes every partial estimate, but
@@ -403,6 +471,56 @@ export class AcpDriver implements TurnDriver {
 				finished: true,
 				aborted,
 			});
+		}
+	}
+
+	/** Model + thought level (parity-critical), then mode (best-effort: auto
+	 *  policy converges the modes anyway). */
+	#applyTurnConfig(conn: AcpConnection, turn: ActiveTurn): Promise<void> {
+		const request = turn.request;
+		return (async () => {
+			await conn.setConfigOption(turn.sessionId, "model", request.model);
+			if (request.effort) await conn.setConfigOption(turn.sessionId, "thought_level", request.effort);
+			try {
+				await conn.setConfigOption(turn.sessionId, "mode", acpMode(request.mode, request.skipPermissions));
+			} catch (err) {
+				this.#log("mode-apply-failed", { message: describe(err) });
+			}
+		})();
+	}
+
+	/** Reload-retry for reused sessions: agy may drop a held session, and the
+	 *  reload is the only restore. Only quiet, live turns retry — a turn that
+	 *  already streamed output or parks would double-run side effects, and a
+	 *  closing turn (abort, timer, connection exit) must settle as-is. */
+	async #sessionStep<T>(
+		conn: AcpConnection,
+		turn: ActiveTurn,
+		reused: boolean,
+		step: () => Promise<T>,
+		onReload?: () => Promise<void>,
+	): Promise<T> {
+		const retryable = () =>
+			reused &&
+			!turn.closed &&
+			!turn.aborted &&
+			turn.abortedBy === null &&
+			turn.textDeltas === 0 &&
+			turn.thoughtDeltas === 0 &&
+			turn.toolCalls.size === 0 &&
+			turn.parks === 0;
+		try {
+			return await step();
+		} catch (err) {
+			if (!retryable()) throw err;
+			this.#log("session-reload-retry", { sessionId: turn.sessionId, message: describe(err) });
+			conn.dropSession(turn.sessionId);
+			this.#stats.sessionsLoaded += 1;
+			await conn.loadSession(turn.sessionId, turn.request.cwd);
+			if (!retryable()) throw err;
+			this.#armIdle(turn);
+			if (onReload) await onReload();
+			return await step();
 		}
 	}
 
@@ -506,7 +624,9 @@ export class AcpDriver implements TurnDriver {
 				// Only native failures feed the silent-failure note: bridge tool
 				// errors are pi's own parking surface (the provider already surfaces
 				// them), not an agy-native tool the model failed to recover from.
-				if (!mapped.mcpServer) {
+				// entry?.mcpServer covers lean update frames stripped of
+				// name/rawInput: the start frame's unwrapped server decides.
+				if (!(mapped.mcpServer ?? entry?.mcpServer)) {
 					turn.sawToolError = true;
 					turn.lastToolError = { name, message: mapped.message };
 				}
@@ -562,19 +682,23 @@ export class AcpDriver implements TurnDriver {
 		this.#generation += 1;
 		this.#state = "starting";
 		this.#stats.spawns += 1;
+		const lean = this.#opts.leanAgent?.();
+		const binArgs = typeof this.#opts.binArgs === "function" ? this.#opts.binArgs() : this.#opts.binArgs;
 		const conn = new AcpConnection({
 			bin: typeof this.#opts.bin === "function" ? this.#opts.bin() : this.#opts.bin,
-			binArgs: typeof this.#opts.binArgs === "function" ? this.#opts.binArgs() : this.#opts.binArgs,
+			binArgs: lean ? [...(binArgs ?? []), "--agent", lean.name] : binArgs,
 			isolateHome: this.#opts.isolateHome,
+			leanAgent: lean,
 			extraEnv: this.#opts.extraEnv,
 			cwd: request.cwd,
 			mcpServers: this.#opts.mcpServers,
 			log: (msg, data) => this.#log(msg, data),
-			// Fail-closed permissions: skipPermissions answers allow; a standing
-			// policy override (approvals.mode allow) may widen that; everything
+			// Fail-closed permissions: skipPermissions answers allow unless the
+			// approval gate is active; then (and for non-skip turns) a standing
+			// policy decides (approvals.mode allow widens to auto), everything
 			// else goes to the human handler or denies.
 			permissions: () =>
-				this.#active?.request.skipPermissions
+				this.#active?.request.skipPermissions && !this.#opts.gateActive?.()
 					? "auto"
 					: (this.#opts.permissionPolicy?.() ?? "deny"),
 			onPermissionRequest: this.#opts.onPermissionRequest
@@ -783,6 +907,11 @@ export class AcpDriver implements TurnDriver {
 
 	#settle(turn: ActiveTurn, outcome: TurnOutcome): void {
 		if (turn.closed) return;
+		// Provenance for the sync settle contract, populated once here so the
+		// failTurn, connection-exit and abort paths all carry it (??= keeps any
+		// explicitly set value).
+		outcome.promptAttempted ??= turn.promptStarted;
+		outcome.promptTerminal ??= turn.sawResult;
 		const flushed = turn.response.flush();
 		if (flushed) {
 			turn.textDeltas += 1;
@@ -897,15 +1026,24 @@ export class AcpDriver implements TurnDriver {
 		return usage;
 	}
 
-	/** Normalize PromptResponse.usage from multi-inference billing sums into
-	 *  single-inference context occupancy (total_tokens, input_tokens, and
-	 *  cache_read_tokens) so pi's gauge and isContextOverflow() never false-fire
-	 *  on summed cacheRead/input across tool-call batches. */
+	/** Keep PromptResponse.usage billing fields, replace only the context
+	 *  total. Occupancy frames win; otherwise derive (issue #12, derivation
+	 *  in AGENTS.md). */
 	#contextCorrectedUsage(turn: ActiveTurn, usage: AgyUsage): AgyUsage {
-		return contextCorrectedUsage(usage, {
-			toolBatches: turn.toolBatches,
-			contextUsed: turn.contextUsed,
-		});
+		return { ...usage, total_tokens: turn.contextUsed ?? this.#derivedContextTokens(turn, usage) };
+	}
+
+	/** PromptResponse.usage sums input+cacheRead+output over EVERY inference
+	 *  of the prompt, but pi reads Usage.totalTokens as the live context
+	 *  length. Each inference's cacheRead is at least the warm prefix C0, so
+	 *  the batch average lower-bounds C0 and added content reaches the total
+	 *  through the Σinput term; exact at one batch (the raw aggregate). Full
+	 *  derivation in AGENTS.md. */
+	#derivedContextTokens(turn: ActiveTurn, usage: AgyUsage): number {
+		const input = usage.input_tokens ?? 0;
+		const output = usage.output_tokens ?? 0;
+		const cacheRead = usage.cache_read_tokens ?? 0;
+		return input + output + Math.ceil(cacheRead / (turn.toolBatches + 1));
 	}
 
 	#log(msg: string, data?: unknown): void {
