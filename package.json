@@ -1,7 +1,7 @@
 {
   "name": "@estebanforge/pi-antigravity-bridge",
-  "version": "1.23.2",
-  "description": "Gemini provider for Pi on the Antigravity ACP server (official Google ACP) or the stream-json agy CLI. Use antigravity/* models in Pi. Full /model picker support. Models runs Pi's tools. ToS safe to use.",
+  "version": "1.23.2-local.1",
+  "description": "Local fork of @estebanforge/pi-antigravity-bridge 1.23.2 (+ native ACP /agy compact, ACP auto-compaction with collision guard, antigravity:compact EventBus hook, eager direct tool _meta for agy 1.5.26+, and bridge_call_tool arguments fallback).",
   "keywords": [
     "pi-package",
     "pi-extension",
@@ -33,6 +33,9 @@
     "access": "public"
   },
   "type": "module",
+  "scripts": {
+    "test": "node --test tests/run-tests.mjs"
+  },
   "files": [
     "extensions",
     "src",
