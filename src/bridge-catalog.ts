@@ -79,25 +79,32 @@ export function bridgedPiTools(
 			? tool.name === "codemode" || !isCoreBuiltin(tool)
 			: mode === "mcp"
 				? /pi-mcp-adapter/.test(tool.sourceInfo?.source ?? "") || isBuiltinMcp(tool)
-				// ACP must declare pi's default builtins directly: its native tool
-				// calls execute agy-side (provider Gate C), so pi's tools would be
-				// unreachable pi-side and long commands would bypass the poll
-				// machinery entirely. Limited to the seven defaults: a builtin like
-				// codemode stays codemode-mode-only on both engines. stream-json
-				// keeps the DEFAULTS native too: its native commands also run
-				// agy-side (pi only re-executes read-only calls for card
-				// rendering). Builtin MCP/discovery tools are different: they run
-				// pi-side on both engines, so they bridge like any extension tool.
-				: !isCoreBuiltin(tool) || (engine === "acp" && PI_DEFAULT_TOOLS.has(tool.name))),
+				// ACP must declare pi's default builtins directly: undeclared tools
+				// fall through to agy's native twins (run_command, view_file),
+				// unreachable pi-side and past the poll machinery. Limited to the
+				// seven defaults. codemode is the one core builtin that also
+				// bridges in `all` (issue #55): pi's own default coexistence
+				// surface, proxied by partitionBridgeTools on both engines so the
+				// script source stays one bridge_call_tool argument. stream-json
+				// keeps the DEFAULTS out: its native commands run agy-side (pi
+				// only re-executes read-only calls for card rendering). Builtin
+				// MCP/discovery tools run pi-side on both engines, so they bridge
+				// like any extension tool.
+				: !isCoreBuiltin(tool) || (engine === "acp" && PI_DEFAULT_TOOLS.has(tool.name)) || tool.name === "codemode"),
 	);
 }
 
-/** Split authorized bridge tools into always-loaded Pi defaults and proxied extension tools. */
-export function partitionBridgeTools<T extends BridgeToolInfo>(tools: readonly T[]): { direct: T[]; proxied: T[] } {
+/** Split authorized bridge tools into always-loaded Pi defaults and proxied extension tools.
+ *  extraDirect promotes user-named extension tools into the direct catalog
+ *  (direct-tools.txt). codemode is exempt: CODEMODE_MIXED_NOTE and the lean
+ *  codemodeDirect flag teach the pair shape for it (#57), so a file naming it
+ *  must not contradict the catalog notes. */
+export function partitionBridgeTools<T extends BridgeToolInfo>(tools: readonly T[], extraDirect?: ReadonlySet<string>): { direct: T[]; proxied: T[] } {
 	const direct: T[] = [];
 	const proxied: T[] = [];
 	for (const tool of tools) {
-		if (PI_DEFAULT_TOOLS.has(tool.name)) direct.push(tool);
+		if (tool.name === "codemode") proxied.push(tool);
+		else if (PI_DEFAULT_TOOLS.has(tool.name) || extraDirect?.has(tool.name)) direct.push(tool);
 		else proxied.push(tool);
 	}
 	return { direct, proxied };
@@ -116,6 +123,30 @@ export function codemodeCatalog<T extends BridgeToolInfo>(
 		? [{ name: cm.name, description: cm.description ?? cm.name, inputSchema: serializeToolSchema(cm.parameters) }]
 		: [];
 	return { direct, proxied };
+}
+
+/** The catalog split BOTH surfaces must agree on (tools/list and the
+ *  bridge_tool_info handler): one function so the pair listing can never
+ *  contradict the advertised catalog. Extras are inert in codemode mode (the
+ *  codemode-only projection owns that catalog) and under lean (defaults stay
+ *  direct in tools/list, but info serves the full authorized discovery set). */
+export function bridgeCatalogSplit<T extends BridgeToolInfo>(
+	authorized: readonly T[],
+	opts: { mode: BridgeTools; lean: boolean; extras?: ReadonlySet<string> },
+): { directDefs: Array<{ name: string; description: string; inputSchema: object }>; proxiedForInfo: T[] } {
+	if (opts.mode === "codemode") {
+		const cm = codemodeCatalog(authorized);
+		return { directDefs: cm.direct, proxiedForInfo: opts.lean ? [...authorized] : cm.proxied };
+	}
+	const { direct, proxied } = partitionBridgeTools(authorized, opts.lean ? undefined : opts.extras);
+	return {
+		directDefs: direct.map((t) => ({
+			name: t.name,
+			description: t.description ?? t.name,
+			inputSchema: serializeToolSchema(t.parameters),
+		})),
+		proxiedForInfo: opts.lean ? [...authorized] : proxied,
+	};
 }
 
 /** Build the bridge_tool_info MCP tool definition listing proxied extension tool names. */

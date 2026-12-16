@@ -18,6 +18,7 @@
 // is no toolUse stopReason and no tool-result delivery path back to pi.
 
 import {
+	calculateCost,
 	createAssistantMessageEventStream,
 	getCurrentSystemPrompt,
 	getCurrentTools,
@@ -40,11 +41,16 @@ import { SubagentRoster } from "./subagent-roster.js";
 import { clampOverflowUsage, toPiUsage } from "./stream-events.js";
 import { mapAgyToolToNative } from "./native-tools.js";
 import { ACP_MUTATING_TOOLS } from "./native-fileops.js";
+import { COMPACT_RETURN_SENTENCE } from "./lean-agent.js";
+import { PROMPT_APPEND_CAP, readPromptAppendix } from "./prompt-append.js";
 import { toAgyEffort, type AgyModelEntry } from "./models.js";
-import { AcpHistorySync, OutboundFrameBudgetError } from "./acp/history-sync.js";
+import { AcpHistorySync } from "./acp/history-sync.js";
+import { OutboundFrameBudgetError, packPromptFrame, toFrameImages } from "./acp/frame-pack.js";
 import { SessionStore, type AgySession } from "./sessions.js";
-import { detectQuotaNotice, detectStrictQuotaNotice, quotaErrorMessage } from "./quota-notice.js";
+import { detectQuotaNotice, detectStrictQuotaNotice, quotaErrorMessage, STRICT_SIGNATURE } from "./quota-notice.js";
+import { quotaMemoArm, quotaMemoRemaining } from "./quota-memo.js";
 import { authErrorMessage, detectAuthNotice, detectStrictAuthNotice, isAuthErrorMessage } from "./auth-state.js";
+import { detectExecutorNotice, executorErrorMessage } from "./executor-notice.js";
 import { redactText } from "./redact.js";
 import { DEFAULT_ACP_DIGEST_MAX_CHARS, loadConfig } from "./config.js";
 import { GATE_MARKER, mapNativeToShadow, stripMarkerFields } from "./approval-gate.js";
@@ -95,6 +101,7 @@ const stagedAgentByConversation = new Map<string, string>();
 // episode in the rotated conversation stays silent (the first warn already
 // told the user the prompt is churning).
 const sysCapWarned = new Set<string>();
+let promptAppendCapWarned = false;
 
 /** Per-session mid-park steering cursor: the context length the current turn
  *  was dispatched with, and the transcript index past the last steer actually
@@ -105,8 +112,9 @@ const sysCapWarned = new Set<string>();
  *  falls back to the anchor rule. */
 const steerCursors = new Map<string, { dispatchedAt: number; deliveredThrough: number }>();
 
-/** Zero-usage helper. agy doesn't expose token counts; pi's cost math gets
- *  zeros (we're not billing through this provider). */
+/** Zero-usage helper: the starting usage of every turn. Token counts arrive
+ *  later from agy's usage frames and the model's `cost` prices them on landing
+ *  (e.g. pi's `modelOverrides.<id>.cost`); a zero-priced model stays zero. */
 function zeroUsage(): Usage {
 	return {
 		input: 0,
@@ -329,9 +337,24 @@ export const TOOL_PRIORITY_NOTE =
 /** Appended after the tool-priority note when the bridge runs in codemode
  *  configuration: the engine's catalog has no direct file tools, so the
  *  note's "use the Pi Bridge tools" instruction must be redirected into
- *  scripts. */
+ *  scripts. Names no concrete tools (issue #48 follow-up): pi's active set
+ *  varies per session and ALL_TOOLS only lists the live one, so any
+ *  enumerated callable list invents tools.<name>() calls that cannot
+ *  resolve. States codemode's own argument shape and the return-size hint
+ *  (issue #52): agy lists pi-bridge tools lazily, so without the shape here
+ *  fresh sessions burn a native read_file on codemode.json to learn it, and
+ *  large returns spill to output.txt the model then reads natively. */
 export const CODEMODE_NOTE =
-	"This conversation runs in codemode configuration: the direct Pi file tools (read, ls, grep, find, edit, write, bash) are not in your tool list; call them from inside codemode scripts as tools.read, tools.ls, tools.grep, tools.find, tools.edit, tools.write, tools.bash. Long or multi-step file work belongs in one script, not many tool calls.";
+	`This conversation runs in codemode configuration: pi's direct tools are not in your tool list; call pi tools from inside codemode scripts as tools.<name>(args). Scripts run pi-side as the body of an async function: top-level await and return work. ALL_TOOLS lists the tools your scripts can actually call, searchTools("<query>") ranks them, and describeTool("<name>") shows a call shape before you use one. codemode itself takes one argument, your script source: {"code": "<JavaScript>"}; its schema is stated here, so never read a codemode.json manifest to check it. Long or multi-step work belongs in one script, not many tool calls. ${COMPACT_RETURN_SENTENCE} Keep each script's return compact, roughly under 8 KB: larger returns can spill to a .system_generated/steps/<n>/output.txt file; if one appears anyway, read it with a codemode script, not a native read.`;
+
+/** Issue #55: shipped in bridgeTools "all" when the bridged catalog actually
+ *  has codemode. CODEMODE_NOTE cannot ride there: its premise ("direct tools
+ *  are not in your tool list") is false in a mixed catalog and it would
+ *  contradict ACP_TOOL_NOTE. The mixed variant stays engine-neutral ("call
+ *  tools directly", whichever surface the engine has) and states codemode's
+ *  pair-call shape (#52: no manifest read) plus the compact-return hint. */
+export const CODEMODE_MIXED_NOTE =
+	`codemode is also available for batched or multi-step work: call bridge_call_tool with name "codemode" and arguments_json {"code": "<JavaScript source>"}; its schema is stated here, so never read a codemode.json manifest to check it. Call tools directly for single operations; a script earns its keep when several steps or tools compose into one answer. Scripts run pi-side as the body of an async function: top-level await and return work, and they call pi tools as tools.<name>(args); ALL_TOOLS lists the tools your scripts can actually call, searchTools("<query>") ranks them, and describeTool("<name>") shows a call shape before you use one. ${COMPACT_RETURN_SENTENCE} Keep each script's return compact, roughly under 8 KB: larger returns can spill to a .system_generated/steps/<n>/output.txt file; read it with a codemode script.`;
 
 /** Appended after the tool-priority note when the engine's catalog actually
  *  declares pi's builtins directly (bridgeTools "all" on ACP). On ACP the
@@ -345,17 +368,16 @@ export function buildFullPrompt(
 	systemPrompt: string | undefined,
 	digest: string,
 	prompt: string,
-	options?: { codemodeOnly?: boolean; acpToolsDirect?: boolean; lean?: boolean; sysPromptUpdate?: boolean },
+	options?: { codemodeOnly?: boolean; codemodeMixed?: boolean; acpToolsDirect?: boolean; lean?: boolean; sysPromptUpdate?: boolean; userAppend?: string },
 ): string {
 	const parts: string[] = [];
 	if (systemPrompt) {
 		const preamble = options?.sysPromptUpdate ? SYSTEM_PROMPT_UPDATE_PREAMBLE : SYSTEM_PROMPT_PREAMBLE;
 		const notes = toolNotes(options);
-		parts.push(
-			notes.length > 0
-				? `${preamble}\n\n${systemPrompt}\n\n${notes}\n\n${SYSTEM_PROMPT_END}`
-				: `${preamble}\n\n${systemPrompt}\n\n${SYSTEM_PROMPT_END}`,
-		);
+		const block = [systemPrompt, notes, options?.userAppend]
+			.filter((s): s is string => typeof s === "string" && s.length > 0)
+			.join("\n\n");
+		parts.push(`${preamble}\n\n${block}\n\n${SYSTEM_PROMPT_END}`);
 	}
 	if (digest) {
 		parts.push(`${DIGEST_PREAMBLE}\n\n${digest}`);
@@ -370,10 +392,11 @@ export function buildFullPrompt(
  *  staged agent file (which concatenates the notes without buildFullPrompt).
  *  Lean sessions ship NO notes: every note asserts a typed per-tool surface
  *  a lean agent never has; the staged lean agent body is the protocol. */
-function toolNotes(options?: { codemodeOnly?: boolean; acpToolsDirect?: boolean; lean?: boolean }): string {
+function toolNotes(options?: { codemodeOnly?: boolean; codemodeMixed?: boolean; acpToolsDirect?: boolean; lean?: boolean }): string {
 	if (options?.lean) return "";
 	const parts = [TOOL_PRIORITY_NOTE];
 	if (options?.acpToolsDirect) parts.push(ACP_TOOL_NOTE);
+	if (options?.codemodeMixed) parts.push(CODEMODE_MIXED_NOTE);
 	if (options?.codemodeOnly) parts.push(CODEMODE_NOTE);
 	return parts.join("\n\n");
 }
@@ -744,6 +767,7 @@ export interface BlockState {
 	textIdx: number | null;
 	thinkingIdx: number | null;
 	started: boolean;
+	model: Model<Api>;
 }
 
 export interface NativeDisplayEvent {
@@ -806,6 +830,11 @@ export interface StreamSimpleDeps {
 	 *  adapt to the catalog the engine actually got; omitted in tests,
 	 *  which reads as "the configured mode is authoritative". */
 	hasActiveTool?: (name: string) => boolean;
+	/** Live bridged-catalog membership: the same filter chain the engine
+	 *  sees (mode, active set, session hides). Omitted in tests, which
+	 *  fall back to hasActiveTool or "the configured mode is
+	 *  authoritative". */
+	catalogHasTool?: (name: string) => boolean;
 	/** Per-provider handoff runtime: the mode each session key's last
 	 *  dispatched turn used (continuations must settle under the same
 	 *  contract as the parked turn) and consecutive warm-session rebuild
@@ -1708,6 +1737,10 @@ export interface DriverDeps {
 	leanAgent?: boolean;
 	/** Live pi-side tool visibility (see StreamSimpleDeps). */
 	hasActiveTool?: (name: string) => boolean;
+	/** Live bridged-catalog membership (mode + active set + session hides).
+	 *  Prompt notes must match the catalog the engine actually got; omitted
+	 *  in tests, which fall back to hasActiveTool or "authoritative". */
+	catalogHasTool?: (name: string) => boolean;
 	/** Per-provider handoff runtime (see StreamSimpleDeps). */
 	handoffRuntime?: {
 		mode: Map<string, "digest" | "sync">;
@@ -1796,6 +1829,7 @@ export function consumeActivity(
 			return "continue";
 		case "usage":
 			toPiUsage(activity.usage, partial.usage);
+			calculateCost(blocks.model, partial.usage);
 			return "continue";
 		case "tool_start":
 			// Transient status while Antigravity executes; no Pi tool call or
@@ -1961,7 +1995,7 @@ async function runTurnDriver(
 	deps: DriverDeps,
 ): Promise<void> {
 	const partial = newAssistant(model);
-	const blocks: BlockState = { partial, textIdx: null, thinkingIdx: null, started: false };
+	const blocks: BlockState = { partial, textIdx: null, thinkingIdx: null, started: false, model };
 
 	const cwd = (options as { cwd?: string } | undefined)?.cwd ?? process.cwd();
 	const key = sessionKey(options, cwd, deps.engine, deps.leanAgent === true);
@@ -2163,6 +2197,9 @@ async function runTurnDriver(
 		}
 		return `\n\n${buildImageNote(staged.paths)}`;
 	};
+	// An oversized ACP frame offloads images to disk and points the model at
+	// them; with no bridged tools nobody can read a staged path (issue #56).
+	const canReadFiles = config.bridgeTools !== "none";
 
 	const entry = entries.find((e) => e.id === model.id) ?? null;
 	const agyModel = entry?.full ?? model.id;
@@ -2174,21 +2211,28 @@ async function runTurnDriver(
 	// settle contract below so a digest redelivery over a sync-latched
 	// session settles digest-shaped.
 	let digestDispatched = false;
-	// The codemode note ships only when the engine's catalog actually has
-	// the tool: pi registers codemode inactive by default, and the note
-	// would otherwise point at scripts the engine cannot call. No probe
-	// dep (tests) reads as "the configured mode is authoritative".
-	let codemodeNote = false;
-	if (config.bridgeTools === "codemode") {
-		// A stale pi handle throws on getActiveTools after /reload or a
-		// session replacement; fall back to the configured value rather
-		// than killing the turn from the prompt-builder path.
+	// A codemode note ships only when the engine's catalog actually has the
+	// tool: pi registers codemode inactive by default, and the note would
+	// otherwise point at scripts the engine cannot call. The probe reads the
+	// LIVE bridged catalog (active AND not session-hidden); hasActiveTool
+	// alone misses /agy tools hide codemode. No probe dep (tests) reads as
+	// "the configured mode is authoritative".
+	let codemodeBridged = true;
+	if (deps.catalogHasTool || deps.hasActiveTool) {
 		try {
-			codemodeNote = deps.hasActiveTool?.("codemode") ?? true;
+			codemodeBridged = deps.catalogHasTool?.("codemode") ?? deps.hasActiveTool?.("codemode") ?? true;
 		} catch {
-			codemodeNote = true;
+			codemodeBridged = true;
 		}
 	}
+	const codemodeNote = config.bridgeTools === "codemode" && codemodeBridged;
+	// Issue #55: bridgeTools "all" ships the short mixed variant, never
+	// CODEMODE_NOTE (its "no direct tools" premise is false there). The two
+	// notes are mutually exclusive by config: bridgeTools is one value. The
+	// mixed note requires a probe dep: without one the catalog is unknown,
+	// and a note for a tool the engine cannot call is worse than none.
+	const codemodeMixedNote =
+		config.bridgeTools === "all" && (deps.catalogHasTool || deps.hasActiveTool) && codemodeBridged;
 	// The ACP note ships only when the engine's catalog actually declares
 	// pi's builtins: bridgeTools "all" on ACP AND bash in pi's active set
 	// (pi can start with a narrowed toolset; a hidden bash is a deliberate
@@ -2206,6 +2250,17 @@ async function runTurnDriver(
 	// Lean agent mode: notes suppressed (see toolNotes); latched at factory
 	// time because the spawned process only saw the flag at spawn.
 	const lean = deps.leanAgent === true;
+	// User prompt appendix (issue #59): rides the system prompt block after
+	// the bridge notes; lean skips it (the lean body is the protocol). Read
+	// per dispatch: an edit applies on the next shipped block, gated by the
+	// systemPrompt hash like any other prompt change.
+	const userAppend = lean ? { text: "", truncated: false } : readPromptAppendix();
+	if (userAppend.truncated && !promptAppendCapWarned) {
+		promptAppendCapWarned = true;
+		deps.log?.("prompt-append-capped", { cap: PROMPT_APPEND_CAP }, "warn");
+	}
+	const sysWithAppend = (raw: string | undefined): string | undefined =>
+		raw !== undefined && userAppend.text ? `${raw}\n\n${userAppend.text}` : raw;
 	// The sync orchestrator for THIS pass when the sync gate dispatched; the
 	// settle (and the park persist) sit outside the fresh-pass block, so the
 	// binding is function-level (the round-1 settle scope trap).
@@ -2409,7 +2464,7 @@ async function runTurnDriver(
 			!redeliveryConversation &&
 			!existing?.sync?.digestFallback
 		) {
-			const turn = new AcpHistorySync(context.messages, existing, { isBacklogShape: isBacklogUserShape });
+			const turn = new AcpHistorySync(context.messages, existing, { isBacklogShape: isBacklogUserShape, canReadFiles });
 			syncTurn = turn;
 			deps.log?.(
 				"sync-plan",
@@ -2437,7 +2492,7 @@ async function runTurnDriver(
 			sysPlan = planSystemPrompt({
 				enabled: Boolean(config.systemPrompt),
 				engineIsAcp: true,
-				current: syncSys,
+				current: sysWithAppend(syncSys),
 				bound: !turn.freshConversation,
 				storedHash: existing?.systemPromptHash,
 				storedUpdates: existing?.systemPromptUpdates,
@@ -2454,7 +2509,7 @@ async function runTurnDriver(
 				// coordinator calls throw on invariants: both must fail the turn
 				// visibly, not surface as an unhandled rejection.
 				const input = turn.inputFor({
-					prompt: buildFullPrompt(sys, "", userPrompt ?? "", { codemodeOnly: codemodeNote, acpToolsDirect, lean, sysPromptUpdate: sysPlan.ship === "update" }) + stageImageNote(syncImages),
+					prompt: buildFullPrompt(sys, "", userPrompt ?? "", { codemodeOnly: codemodeNote, codemodeMixed: codemodeMixedNote, acpToolsDirect, lean, userAppend: userAppend.text, sysPromptUpdate: sysPlan.ship === "update" }) + stageImageNote(syncImages),
 					images: syncImages,
 				});
 				turn.bound(key);
@@ -2490,7 +2545,7 @@ async function runTurnDriver(
 						sysPlan = planSystemPrompt({
 							enabled: Boolean(config.systemPrompt),
 							engineIsAcp: true,
-							current: syncSys,
+							current: sysWithAppend(syncSys),
 							bound: false,
 							storedHash: undefined,
 							storedUpdates: undefined,
@@ -2498,7 +2553,7 @@ async function runTurnDriver(
 						});
 						const fresh = turn.loadFailed({
 							prompt:
-								buildFullPrompt(config.systemPrompt ? getCurrentSystemPrompt(context.messages) || undefined : undefined, "", userPrompt ?? "", { codemodeOnly: codemodeNote, acpToolsDirect, lean }) +
+								buildFullPrompt(config.systemPrompt ? getCurrentSystemPrompt(context.messages) || undefined : undefined, "", userPrompt ?? "", { codemodeOnly: codemodeNote, codemodeMixed: codemodeMixedNote, acpToolsDirect, lean, userAppend: userAppend.text }) +
 								stageImageNote(syncImages),
 							images: syncImages,
 						});
@@ -2610,7 +2665,7 @@ async function runTurnDriver(
 			sysPlan = planSystemPrompt({
 				enabled: Boolean(config.systemPrompt),
 				engineIsAcp: deps.engine === "acp",
-				current: rawSysPrompt,
+				current: sysWithAppend(rawSysPrompt),
 				bound: Boolean(existing?.conversationId),
 				storedHash: existing?.systemPromptHash,
 				storedUpdates: existing?.systemPromptUpdates,
@@ -2631,7 +2686,8 @@ async function runTurnDriver(
 				const stagedBody = [
 					SYSTEM_PROMPT_PREAMBLE,
 					rawSysPrompt,
-					toolNotes({ codemodeOnly: codemodeNote, acpToolsDirect, lean }),
+					toolNotes({ codemodeOnly: codemodeNote, codemodeMixed: codemodeMixedNote, acpToolsDirect, lean }),
+					...(userAppend.text ? [userAppend.text] : []),
 				].join("\n\n");
 				const stagedName = stageSyspromptAgent(stagedBody);
 				if (stagedName) {
@@ -2671,7 +2727,7 @@ async function runTurnDriver(
 		// is ACP-only.
 		const requestConversation = redeliveryConversation ?? existing?.conversationId ?? null;
 		const acpFallback =
-			!syncTurn && deps.engine === "acp" && requestConversation && !resume && late.length === 0
+			!syncTurn && engine === "acp" && requestConversation && !resume && late.length === 0
 				? (() => {
 						const fbSys = config.systemPrompt
 							? getCurrentSystemPrompt(context.messages) || undefined
@@ -2687,7 +2743,7 @@ async function runTurnDriver(
 						// Both features off: the variant would equal the plain prompt.
 						if (!fbSys && !freshDigest?.text) return undefined;
 						return {
-							prompt: buildFullPrompt(fbSys, "", deliveredPrompt, { codemodeOnly: codemodeNote, acpToolsDirect, lean }) + stageImageNote(runImages),
+							prompt: buildFullPrompt(fbSys, "", deliveredPrompt, { codemodeOnly: codemodeNote, codemodeMixed: codemodeMixedNote, acpToolsDirect, lean, userAppend: userAppend.text }) + stageImageNote(runImages),
 							contextBlock: freshDigest?.text
 								? {
 										uri: `urn:pi-bridge:context-digest/fresh/${messageCount}`,
@@ -2706,8 +2762,10 @@ async function runTurnDriver(
 				? buildLateResultPrompt(late, deliveredPrompt || undefined)
 				: buildFullPrompt(sysPrompt, embeddedDigest ? "" : digestFinal, deliveredPrompt, {
 						codemodeOnly: codemodeNote,
+						codemodeMixed: codemodeMixedNote,
 						acpToolsDirect,
 						lean,
+						userAppend: userAppend.text,
 						// Inert unless sysPrompt is set (update ship): the preamble
 						// swap only applies inside a shipped block.
 						sysPromptUpdate: sysPlan?.ship === "update",
@@ -2715,6 +2773,32 @@ async function runTurnDriver(
 			stageImageNote(runImages);
 		if (!syncTurn) {
 			try {
+				// ACP frames over the budget offload images instead of silently
+				// hitting the engine truncation band (issue #56). The fallback is
+				// packed on its own: its prompt differs, so it cannot share a result.
+				const digestContextBlock = embeddedDigest
+					? { uri: `urn:pi-bridge:context-digest/${messageCount}`, text: `${DIGEST_PREAMBLE}\n\n${embeddedDigest}` }
+					: undefined;
+				const packedMain =
+					engine === "acp"
+						? packPromptFrame(
+								{ prompt: fullPrompt, images: toFrameImages(runImages, "request"), contextBlock: digestContextBlock },
+								{ canReadFiles },
+							)
+						: undefined;
+				const fallback = acpFallback
+					? (() => {
+							const packed = packPromptFrame(
+								{
+									prompt: acpFallback.prompt,
+									images: toFrameImages(runImages, "request"),
+									contextBlock: acpFallback.contextBlock,
+								},
+								{ canReadFiles },
+							);
+							return { prompt: packed.prompt, contextBlock: packed.contextBlock, images: packed.images.length > 0 ? packed.images : undefined };
+						})()
+					: undefined;
 				handle = await deps.driver.run({
 					cwd,
 					model: agyModel,
@@ -2724,16 +2808,11 @@ async function runTurnDriver(
 					timeoutMin: config.turnTimeoutMin,
 					inactivityMin: config.inactivityTimeoutMin,
 					conversationId: redeliveryConversation ?? existing?.conversationId ?? null,
-					prompt: fullPrompt,
-					images: runImages.length > 0 ? runImages : undefined,
+					prompt: packedMain?.prompt ?? fullPrompt,
+					images: packedMain ? (packedMain.images.length > 0 ? packedMain.images : undefined) : runImages.length > 0 ? runImages : undefined,
 					agent,
-					fallback: acpFallback,
-					contextBlock: embeddedDigest
-						? {
-								uri: `urn:pi-bridge:context-digest/${messageCount}`,
-								text: `${DIGEST_PREAMBLE}\n\n${embeddedDigest}`,
-							}
-						: undefined,
+					fallback,
+					contextBlock: packedMain ? packedMain.contextBlock : digestContextBlock,
 					signal: options?.signal,
 				});
 				if (!ephemeral) handoffRuntime?.mode.set(key, "digest");
@@ -2745,7 +2824,12 @@ async function runTurnDriver(
 				// callId and stay consumed, as before).
 				for (const l of late) if (l.callId) deps.roundTrips.unclaim(l.callId);
 				deps.log?.("turn-error", { reason: "driver-start-failed", error: msg }, "error");
-				finalize(stream, blocks, "error", isAuthErrorMessage(msg) ? authErrorMessage() : `agy failed to start: ${msg}`);
+				finalize(
+					stream,
+					blocks,
+					"error",
+					err instanceof OutboundFrameBudgetError ? msg : isAuthErrorMessage(msg) ? authErrorMessage() : `agy failed to start: ${msg}`,
+				);
 				return;
 			}
 		}
@@ -2902,6 +2986,12 @@ async function runTurnDriver(
 			? detectStrictQuotaNotice(tailText) || detectStrictQuotaNotice(outcome.response)
 			: detectQuotaNotice(outcome.response);
 		if (quota) {
+			// Arming requires the agy signature (shared by every known agy copy):
+			// a loose shape match that is really quoted prose must settle as the
+			// old one-turn error, not block the model for the quoted window.
+			if (quota.resetsIn && STRICT_SIGNATURE.test(`${tailText}\n${outcome.response}`)) {
+				quotaMemoArm(model.id, quota.resetsIn);
+			}
 			deps.log?.("turn-error", { reason: "quota-exhausted", resetsIn: quota.resetsIn ?? null }, "error");
 			finalize(stream, blocks, "error", quotaErrorMessage(quota));
 			return;
@@ -2917,6 +3007,18 @@ async function runTurnDriver(
 		if (auth) {
 			deps.log?.("turn-error", { reason: "auth-expired" }, "error");
 			finalize(stream, blocks, "error", authErrorMessage());
+			return;
+		}
+		// Same strand: a transient agy executor/backend failure settles as ⚠
+		// notice text with end_turn instead of a driver error (issue #50), so
+		// unattended sessions would publish the error line as a successful reply.
+		// The start-anchored shape never occurs in real prose, so one gate covers
+		// text-only and post-activity turns. Known limits: the early return skips
+		// the background-watch arm (same as quota/auth), and pi's retry re-prompts
+		// the bound conversation, so a post-tool failure can redo side effects.
+		if (detectExecutorNotice(tailText) || detectExecutorNotice(outcome.response)) {
+			deps.log?.("turn-error", { reason: "backend-notice", notice: (outcome.response || tailText).trim().slice(0, 200) }, "error");
+			finalize(stream, blocks, "error", executorErrorMessage());
 			return;
 		}
 	}
@@ -2969,6 +3071,13 @@ async function runTurnDriver(
 				deps.log?.("turn-warning", { reason: "steer-redelivery-unbound", steered: steered.length }, "warn");
 			} else {
 				try {
+					// Same budget contract as the digest dispatch: the steered
+					// redelivery frame is measured and packed on ACP, images
+					// offloading to disk instead of riding the truncation band.
+					const packedLate =
+						engine === "acp"
+							? packPromptFrame({ prompt: deliveredLatePrompt, images: toFrameImages(moreImages, "request") }, { canReadFiles })
+							: undefined;
 					const lateHandle = await deps.driver.run({
 						cwd,
 						model: agyModel,
@@ -2978,8 +3087,8 @@ async function runTurnDriver(
 						timeoutMin: config.turnTimeoutMin,
 						inactivityMin: config.inactivityTimeoutMin,
 						conversationId: conv,
-						prompt: deliveredLatePrompt + stageImageNote(moreImages),
-						images: moreImages.length > 0 ? moreImages : undefined,
+						prompt: packedLate ? packedLate.prompt : deliveredLatePrompt + stageImageNote(moreImages),
+						images: packedLate ? (packedLate.images.length > 0 ? packedLate.images : undefined) : moreImages.length > 0 ? moreImages : undefined,
 						agent: config.agent ?? (conv ? stagedAgentByConversation.get(conv) : undefined),
 						signal: options?.signal,
 					});
@@ -3162,6 +3271,9 @@ async function runTurnDriver(
 	// the window. Clamp before emitting stop so pi-ai's isContextOverflow()
 	// Case 2 does not trigger a phantom overflow compaction on a healthy turn.
 	clampOverflowUsage(blocks.partial.usage, model.contextWindow);
+	// The clamp rescaled the counts; the price must stay derivable from the
+	// emitted usage, not the raw billing sums.
+	calculateCost(blocks.model, blocks.partial.usage);
 	finalize(stream, blocks, "stop");
 }
 
@@ -3206,8 +3318,22 @@ export function createStreamSimple(
 				);
 			}
 			const partial = newAssistant(model);
-			const blocks: BlockState = { partial, textIdx: null, thinkingIdx: null, started: false };
+			const blocks: BlockState = { partial, textIdx: null, thinkingIdx: null, started: false, model };
 			finalize(stream, blocks, "stop");
+			return stream;
+		}
+
+		// Issue #61: a live quota-reset memo fails the attempt before any agy
+		// spawn, with the identical retryable wording so pi's retry
+		// classification and provider failover are unchanged. Pending parks
+		// bypass the memo: their toolResult continuations must reach agy to
+		// resolve, or the park strands until its timeout.
+		const memoReset = (deps.roundTrips?.pendingIds.length ?? 0) === 0 ? quotaMemoRemaining(model.id) : undefined;
+		if (memoReset) {
+			deps.log?.("turn-error", { reason: "quota-exhausted", resetsIn: memoReset }, "error");
+			const partial = newAssistant(model);
+			const blocks: BlockState = { partial, textIdx: null, thinkingIdx: null, started: false, model };
+			finalize(stream, blocks, "error", `${quotaErrorMessage({ resetsIn: memoReset })}; restart pi to force a fresh attempt`);
 			return stream;
 		}
 
@@ -3228,7 +3354,7 @@ export function createStreamSimple(
 		// write-capable, so refuse visibly instead of running false safety.
 		if (config.readOnly || config.mode === "plan") {
 			const partial = newAssistant(model);
-			const blocks: BlockState = { partial, textIdx: null, thinkingIdx: null, started: false };
+			const blocks: BlockState = { partial, textIdx: null, thinkingIdx: null, started: false, model };
 			if (config.readOnly) {
 				deps.log?.("turn-error", { reason: "readonly-refused" }, "warn");
 				finalize(
@@ -3251,7 +3377,7 @@ export function createStreamSimple(
 		const gateMissing = deps.gateUnavailable?.();
 		if (gateMissing) {
 			const partial = newAssistant(model);
-			const blocks: BlockState = { partial, textIdx: null, thinkingIdx: null, started: false };
+			const blocks: BlockState = { partial, textIdx: null, thinkingIdx: null, started: false, model };
 			deps.log?.("turn-error", { reason: "approval-gate-unavailable" }, "warn");
 			finalize(
 				stream,
@@ -3273,6 +3399,7 @@ export function createStreamSimple(
 				pendingCompactionHandoff: deps.pendingCompactionHandoff,
 				handoffRuntime,
 				hasActiveTool: deps.hasActiveTool,
+				catalogHasTool: deps.catalogHasTool,
 				// Record the engine of the driver that will ACTUALLY run: if the
 				// ACP driver is absent, the config switch falls back to stream,
 				// and keying the session as @acp would store a stream
@@ -3287,7 +3414,7 @@ export function createStreamSimple(
 			// Miswired extension: no driver means no engine. Fail the turn visibly
 			// instead of silently producing an empty assistant message.
 			const partial = newAssistant(model);
-			const blocks: BlockState = { partial, textIdx: null, thinkingIdx: null, started: false };
+			const blocks: BlockState = { partial, textIdx: null, thinkingIdx: null, started: false, model };
 			deps.log?.("turn-error", { reason: "driver-not-configured" }, "warn");
 			finalize(stream, blocks, "error", "antigravity driver not configured");
 		}

@@ -1,4 +1,4 @@
-// Lean ACP agent (off by default, config.acp.leanAgent): stage a minimal
+// Lean ACP agent (opt-in only, config.acp.leanAgentOptIn): stage a minimal
 // custom agent into the isolated agy home so the spawned engine runs with
 // agy's default components excluded — the model's only tool becomes the
 // generic call_mcp_tool wrapper reaching the bridge MCP server, instead of
@@ -31,12 +31,28 @@ export interface LeanAgentTool {
 	description?: string;
 }
 
+/** The compact-return discipline, shared verbatim by the lean agent body and
+ *  the lean-off CODEMODE_NOTE (src/provider.ts) so the two surfaces cannot
+ *  drift (issue #52: the note lacked what the lean body had, and lean-off
+ *  sessions paid for it in spill and schema reads). */
+export const COMPACT_RETURN_SENTENCE =
+	"Batch related steps into one script; compute and filter inside the script and return only what the answer needs.";
+
 /** Body for the lean agent file, derived from the LIVE authorized bridge
  *  catalog at spawn time: the three runtime shapes (codemode bridged /
  *  defaults bridged / pair only) each get the protocol their surface needs.
  *  The default-agent prompt notes cannot serve here: they claim typed
  *  per-tool surfaces a lean agent never has. */
-export function leanAgentBody({ tools }: { tools: ReadonlyArray<LeanAgentTool> }): string {
+export function leanAgentBody({
+	tools,
+	codemodeDirect = false,
+}: {
+	tools: ReadonlyArray<LeanAgentTool>;
+	/** Whether codemode rides the direct MCP surface (bridgeTools "codemode"):
+	 *  the tool list alone cannot tell, {name:"codemode"} looks the same
+	 *  proxied (issue #57). */
+	codemodeDirect?: boolean;
+}): string {
 	const available = new Set(tools.map((t) => t.name));
 	const direct = DIRECT_TOOL_NAMES.filter((n) => available.has(n));
 	const parts: string[] = [
@@ -47,12 +63,27 @@ export function leanAgentBody({ tools }: { tools: ReadonlyArray<LeanAgentTool> }
 		parts.push(`Direct pi tools, call by ToolName with their arguments: ${direct.join(", ")}.`);
 	}
 	if (available.has("codemode")) {
+		// pi's codemode description is the only truthful script surface (issue
+		// #48): it is built where the active tool set is known, so the body
+		// must not invent a callable-tool list the scripts cannot resolve.
+		// Codemode is DIRECT only under bridgeTools "codemode" (codemodeCatalog);
+		// in the all-mode catalog it rides the proxied pair like any extension
+		// tool (issues #55/#57), the shape CODEMODE_MIXED_NOTE teaches lean-off.
 		parts.push(
-			'All pi tool work runs through ToolName "codemode": Arguments {"code": "<JavaScript source>"}. Scripts run pi-side as the body of an async function: top-level await and return work; call pi tools as tools.<name>(args) (tools.read, tools.bash, tools.edit, tools.write, tools.grep, tools.find, tools.ls, plus every extension tool); ALL_TOOLS lists every callable tool and searchTools("<query>") ranks them. Batch related steps into one script instead of many calls.',
+			codemodeDirect
+				? 'All pi tool work runs through ToolName "codemode": Arguments {"code": "<JavaScript source>"}.'
+				: 'Batched or multi-step work can also run through ToolName "bridge_call_tool" with Arguments {"name":"codemode","arguments_json":"{\\"code\\":\\"<JavaScript source>\\"}"}.',
 		);
+		const cm = tools.find((t) => t.name === "codemode");
+		if (cm?.description) parts.push(cm.description);
+		else
+			parts.push(
+				'Scripts run pi-side as the body of an async function: top-level await and return work; call pi tools as tools.<name>(args). ALL_TOOLS lists every callable tool, searchTools("<query>") ranks them, and describeTool("<name>") shows a call shape before you use it.',
+			);
+		parts.push(COMPACT_RETURN_SENTENCE);
 	}
 	parts.push(
-		'Other pi tools (extensions) are not advertised by name: call ToolName "bridge_tool_info" with Arguments {"names":["*"]} to list them, or {"names":["<tool>"]} for one tool\'s schema, then run the tool by its ToolName.',
+		'Other pi tools (extensions) are not advertised by name: call ToolName "bridge_tool_info" with Arguments {"names":["*"]} to list them, or {"names":["<tool>"]} for one tool\'s schema, then run one with ToolName "bridge_call_tool" and Arguments {"name":"<tool>","arguments_json":"<its arguments as a stringified JSON object>"}.',
 	);
 	parts.push(
 		'When a call answers STILL RUNNING with a callId, call ToolName "bridge_poll_result" with Arguments {"callId":"<id>"} until it settles. If the poll answer tells you to stop polling and end the turn, obey it: the settled result arrives as your next message.',

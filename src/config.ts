@@ -103,11 +103,14 @@ export interface AcpConfig {
 	 *  not starved after compaction rotation. Env AGY_ACP_DIGEST_MAX_CHARS wins
 	 *  over the file. Stream-json ignores this and keeps its 8k / 25KB cap. */
 	digestMaxChars: number;
-	/** Lean agent mode: spawn the ACP engine with a staged lean agent file
+	/** Lean agent opt-in: spawn the ACP engine with a staged lean agent file
 	 *  (default components excluded) so the model's only tool is the bridge
 	 *  MCP surface. Default false; changing it requires a pi restart (the
-	 *  agent file stages at spawn). Env AGY_ACP_LEAN_AGENT wins over the file. */
-	leanAgent: boolean;
+	 *  agent file stages at spawn). Env AGY_ACP_LEAN_AGENT_OPT_IN wins over
+	 *  the file. Config/env only, no UI surface: a tools-minimal custom agent
+	 *  sits in a gray area of the Antigravity Additional Terms §6 (README,
+	 *  Lean agent mode section). */
+	leanAgentOptIn: boolean;
 }
 
 export interface AgyConfig {
@@ -153,6 +156,17 @@ export interface AgyConfig {
 	 *  these exist for NON-Antigravity provider sessions and every call
 	 *  spends Antigravity quota. Takes effect at pi start (or /reload). */
 	webTools: boolean;
+	/** Native background-task watcher (run_command with WaitMsBeforeAsync):
+	 *  watches the conversation's task logs after a settled turn and wakes
+	 *  the model when they go quiet. Default ON. Turn OFF for long-lived
+	 *  headless RPC orchestrators (issue #53): every wake is a triggerTurn
+	 *  follow-up, so even a genuine completion notice starts a new turn that
+	 *  replaces the orchestrator's canonical reply — and RPC hosts that exit
+	 *  at agent_settled lose the notice anyway. Read live per arm and per
+	 *  wake, so /agy config edits apply without a restart: off also silences
+	 *  an already-running watch's wake. Env AGY_BACKGROUND_WATCH wins over
+	 *  the file. */
+	backgroundWatch: boolean;
 	/** Set after the one-time notice about a leftover legacy invokeTool patch
 	 *  on the installed pi. The notice never repeats; /agy patch-cleanup is
 	 *  always available. */
@@ -253,6 +267,7 @@ const DEFAULTS: AgyConfig = {
 	defaultThinking: "medium",
 	askTool: true,
 	webTools: false,
+	backgroundWatch: true,
 	bridgeTools: "all",
 	digest: true,
 	systemPrompt: true,
@@ -264,7 +279,7 @@ const DEFAULTS: AgyConfig = {
 		sessionTimeoutMs: 20_000,
 		sessionRetryOnTimeout: false,
 		digestMaxChars: 24_000,
-		leanAgent: false,
+		leanAgentOptIn: false,
 	},
 };
 
@@ -373,11 +388,17 @@ function parseReadOnlyValue(raw: unknown, warnings: string[]): boolean {
 	return failClosed(raw);
 }
 
-/** One-line startup/doctor summary for unparseable config values (issue
- *  #23). The toast points at /agy doctor because the per-value detail
- *  (label, raw value, fallback) lives in the parseWarnings row list. */
+/** One-line startup/doctor summary for config warnings (issue #23). The
+ *  toast points at /agy doctor because the per-value detail (label, raw
+ *  value, fallback) lives in the parseWarnings row list. Retired-name
+ *  pointers are counted separately: they are not fallbacks. */
 export function configWarningsMessage(warnings: string[]): string {
-	return `config.json: ${warnings.length} unparseable value${warnings.length === 1 ? "" : "s"} fell back to defaults (readOnly fails closed); run /agy doctor for details.`;
+	const retired = warnings.filter((w) => w.includes("is retired")).length;
+	const unparseable = warnings.length - retired;
+	const parts: string[] = [];
+	if (unparseable > 0) parts.push(`${unparseable} unparseable value${unparseable === 1 ? "" : "s"} fell back to defaults (readOnly fails closed)`);
+	if (retired > 0) parts.push(`${retired} retired config name${retired === 1 ? "" : "s"} ignored`);
+	return `config.json: ${parts.join("; ")}; run /agy doctor for details.`;
 }
 
 /** Read the raw config file (no defaults, no env). Shared by loadConfig and
@@ -494,6 +515,16 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 		? ["1", "true", "on"].includes(process.env.AGY_WEB_TOOLS.toLowerCase())
 		: parseBoolish(file.webTools, "webTools", DEFAULTS.webTools, parseWarnings);
 
+	const envBackgroundWatch = process.env.AGY_BACKGROUND_WATCH;
+	const backgroundWatch = envBackgroundWatch !== undefined
+		? (() => {
+			const v = parseBoolishLiteral(envBackgroundWatch);
+			if (v !== undefined) return v;
+			parseWarnings.push(`AGY_BACKGROUND_WATCH: ${JSON.stringify(envBackgroundWatch)} is not a recognized boolean (true/false, on/off, 1/0); using default ${DEFAULTS.backgroundWatch}`);
+			return DEFAULTS.backgroundWatch;
+		})()
+		: parseBoolish(file.backgroundWatch, "backgroundWatch", DEFAULTS.backgroundWatch, parseWarnings);
+
 	const bridgeRaw = String(process.env.AGY_BRIDGE_TOOLS ?? file.bridgeTools ?? DEFAULTS.bridgeTools).toLowerCase();
 	const bridgeTools: BridgeTools =
 		bridgeRaw === "none" || bridgeRaw === "all" || bridgeRaw === "mcp" || bridgeRaw === "codemode"
@@ -570,16 +601,27 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 		envDigestMax !== undefined
 			? parseAcpDigestMaxChars(envDigestMax, DEFAULTS.acp.digestMaxChars, "AGY_ACP_DIGEST_MAX_CHARS", parseWarnings)
 			: parseAcpDigestMaxChars(fileAcp.digestMaxChars, DEFAULTS.acp.digestMaxChars, "acp.digestMaxChars", parseWarnings);
-	const envLeanRaw = process.env.AGY_ACP_LEAN_AGENT;
-	const leanAgent =
-		envLeanRaw === undefined
-			? parseBoolish(fileAcp.leanAgent, "acp.leanAgent", DEFAULTS.acp.leanAgent, parseWarnings)
-			: (parseBoolishLiteral(envLeanRaw) ?? (() => {
+	// Retired 1.21.x lean names: never read, only pointed at, and only a
+	// TRUTHY value warns (saveConfig persisted leanAgent:false for everyone,
+	// so warning on false would nag every untouched install). No migration:
+	// a pre-rename enablement must land disabled until the user opts in again
+	// knowing the Antigravity ToS gray area (README, §6).
+	if (parseBoolishLiteral((file.acp as Record<string, unknown> | undefined)?.leanAgent) === true) {
+		parseWarnings.push("acp.leanAgent is retired and ignored; set acp.leanAgentOptIn to enable lean (gray area under the Antigravity ToS, see the README)");
+	}
+	const envLeanOptIn = process.env.AGY_ACP_LEAN_AGENT_OPT_IN;
+	const leanAgentOptIn =
+		envLeanOptIn === undefined
+			? parseBoolish(fileAcp.leanAgentOptIn, "acp.leanAgentOptIn", DEFAULTS.acp.leanAgentOptIn, parseWarnings)
+			: (parseBoolishLiteral(envLeanOptIn) ?? (() => {
 				// Issue #23 convention: junk falls back to the default AND warns.
-				parseWarnings.push(`AGY_ACP_LEAN_AGENT: ${JSON.stringify(envLeanRaw)} is not a recognized boolean (true/false, on/off, 1/0); using default ${DEFAULTS.acp.leanAgent}`);
-				return DEFAULTS.acp.leanAgent;
+				parseWarnings.push(`AGY_ACP_LEAN_AGENT_OPT_IN: ${JSON.stringify(envLeanOptIn)} is not a recognized boolean (true/false, on/off, 1/0); using default ${DEFAULTS.acp.leanAgentOptIn}`);
+				return DEFAULTS.acp.leanAgentOptIn;
 			})());
-	const acp: AcpConfig = { usageEstimate, sessionTimeoutMs, sessionRetryOnTimeout, digestMaxChars, leanAgent };
+	if (parseBoolishLiteral(process.env.AGY_ACP_LEAN_AGENT) === true) {
+		parseWarnings.push("AGY_ACP_LEAN_AGENT is retired and ignored; unset it, or set AGY_ACP_LEAN_AGENT_OPT_IN to enable lean");
+	}
+	const acp: AcpConfig = { usageEstimate, sessionTimeoutMs, sessionRetryOnTimeout, digestMaxChars, leanAgentOptIn };
 
 	// Custom agent for stream-json turns (--agent). Env wins over the file
 	// (same pattern as mode). Normalized (trim/cap/control-strip); an empty
@@ -598,6 +640,7 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 		defaultThinking,
 		askTool,
 		webTools,
+		backgroundWatch,
 		bridgeTools,
 		escalateLongTools,
 		digest,
@@ -659,10 +702,10 @@ export function saveConfig(patch: ConfigPatch, configFile: string = configPath()
 			patchAcp?.digestMaxChars ?? fileAcp.digestMaxChars,
 			DEFAULTS.acp.digestMaxChars,
 		),
-		leanAgent:
-			patchAcp?.leanAgent
-				?? parseBoolishLiteral(fileAcp.leanAgent)
-				?? DEFAULTS.acp.leanAgent,
+		leanAgentOptIn:
+			patchAcp?.leanAgentOptIn
+				?? parseBoolishLiteral(fileAcp.leanAgentOptIn)
+				?? DEFAULTS.acp.leanAgentOptIn,
 	};
 	// The DEFAULTS 0 is a load-time placeholder (defaultTurnTimeoutMin resolves
 	// per TTY state); persisting it would flip absence into "cap disabled"
