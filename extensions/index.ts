@@ -99,6 +99,7 @@ import { armBackgroundWatch, rearmPlansFromEntries, type BackgroundWatchEntry, t
 import { redactText } from "../src/redact.js";
 import { leanAgentBody, LEAN_AGENT_NAME } from "../src/lean-agent.js";
 import { createDailyLogger, type DailyLogger } from "../src/daily-log.js";
+import { formatWarnToast } from "../src/warn-toast.js";
 import { registerAskAntigravityTool, toolModelsFromRaw } from "../src/ask-tool.js";
 import { registerWebTools } from "../src/web-tools.js";
 import { bridgeMcpConfigDir, sweepStaleBridgeDirs, TOKEN_HEADER } from "../src/mcp-server.js";
@@ -204,30 +205,17 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// routine disk traffic), so a warn that never reaches the UI is lost.
 	// Every warn toasts here instead; AGY_DEBUG=1 restores the full file
 	// trail. Silent exceptions: deliberate aborts (pi already shows
-	// "Operation aborted") and connection exits (the turn's own error block
-	// carries real crashes). call-tool-fail needs no exclusion here: its tier
-	// is debug or error, never warn. No UI (headless): warn text falls back
-	// to stderr.
+	// "Operation aborted"), connection exits (the turn's own error block
+	// carries real crashes), and turn-end summaries (redundant with the
+	// turn's own error block and primary stall/timeout toast). call-tool-fail
+	// needs no exclusion here: its tier is debug or error, never warn. No UI
+	// (headless): warn text falls back to stderr.
 	const rawFileLog = fileLog.log.bind(fileLog);
 	fileLog.log = (event, data, level) => {
 		rawFileLog(event, data, level);
 		if (level !== "warn") return;
-		if (event.startsWith("abort:") || event === "connection-exited") return;
-		const d = (data ?? {}) as Record<string, unknown>;
-		let text: string;
-		if (event === "round-trip-fail") {
-			text = `Bridge tool call failed: ${String(d.name ?? "tool")} (${String(d.reason ?? "unknown")})`;
-		} else if (event.startsWith("stall:")) {
-			text = "Antigravity stalled with no output; the turn was stopped";
-		} else if (event.startsWith("timeout:")) {
-			text = "Antigravity turn timed out";
-		} else if (event.startsWith("exit:") && event !== "exit:0") {
-			text = "Antigravity process exited unexpectedly";
-		} else if (event === "turn-error") {
-			text = `Antigravity turn issue: ${String(d.reason ?? "unknown")}`;
-		} else {
-			text = `Antigravity warning: ${event}`;
-		}
+		const text = formatWarnToast(event, data);
+		if (text === null) return;
 		if (activeUi) activeUi.notify(text, "warning");
 		else console.error(`[antigravity-bridge] ${text}`);
 	};
