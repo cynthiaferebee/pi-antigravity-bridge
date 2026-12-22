@@ -782,6 +782,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				knownContextTokens: opts.knownContextTokens,
 				isBusy: opts.isBusy,
 				signal: opts.signal,
+				roundTrips,
 				onStart: () => {
 					started = true;
 					opts.ui?.setStatus("agy-compact", opts.ui.theme.fg("dim", "agy compacting…"));
@@ -1414,6 +1415,19 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			args: Record<string, unknown>,
 			signal: AbortSignal,
 		) => {
+			// Fail fast when compaction is running or no streamSimple turn
+			// consumer is draining ToolRoundTrips (prevents 20s park + 110s
+			// poll deadlocks during out-of-band ACP compaction).
+			const unavailable = acpCompactInFlight
+				? `pi-bridge tools are unavailable (compaction is in progress). Do not call pi-bridge tools or ${POLL_TOOL_NAME}; stop and finish immediately without calling tools or polling.`
+				: roundTrips.unavailableReason();
+			if (unavailable) {
+				mcpLog("call-tool-rejected-unavailable", { name, callId, reason: unavailable });
+				return Promise.resolve({
+					content: [{ type: "text", text: `Error: ${unavailable}` }],
+					isError: true,
+				});
+			}
 			// Bridge-local, like activate_skill: answered from the escalation
 			// registry, never parked into pi.
 			if (name === POLL_TOOL_NAME) {

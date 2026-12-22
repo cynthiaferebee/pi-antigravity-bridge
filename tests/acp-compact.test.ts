@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import {
+	ACP_COMPACT_FOCUS_GUARD,
 	DEFAULT_PI_COMPACTION_RESERVE_TOKENS,
 	buildAcpCompactPrompt,
 	compactAcpSession,
@@ -96,12 +97,12 @@ function makeTempStore(): { store: SessionStore; cleanup: () => void } {
 	};
 }
 
-test("buildAcpCompactPrompt handles bare /compact and focus preserving case", () => {
+test("buildAcpCompactPrompt handles bare /compact and focus preserving case with no-tools guard", () => {
 	assert.equal(buildAcpCompactPrompt(), "/compact");
 	assert.equal(buildAcpCompactPrompt("   "), "/compact");
 	assert.equal(
 		buildAcpCompactPrompt("  Keep Fact A (AMBER-91) and ticket #42  "),
-		"/compact Keep Fact A (AMBER-91) and ticket #42",
+		`/compact Keep Fact A (AMBER-91) and ticket #42 ${ACP_COMPACT_FOCUS_GUARD}`,
 	);
 });
 
@@ -280,7 +281,7 @@ test("compactAcpSession falls back to knownContextTokens when only one usage_upd
 			focus: "Preserve API contract",
 			knownContextTokens: 251_967,
 		});
-		assert.equal(requests[0]!.prompt, "/compact Preserve API contract");
+		assert.equal(requests[0]!.prompt, `/compact Preserve API contract ${ACP_COMPACT_FOCUS_GUARD}`);
 		assert.equal(res.ok, true);
 		if (res.ok) {
 			assert.equal(res.beforeTokens, 251_967);

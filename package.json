@@ -1,7 +1,7 @@
 {
   "name": "@estebanforge/pi-antigravity-bridge",
-  "version": "1.23.2-local.2",
-  "description": "Local fork of @estebanforge/pi-antigravity-bridge 1.23.2 (+ native ACP /agy compact, ACP auto-compaction with collision guard, antigravity:compact EventBus hook, eager direct tool _meta for agy 1.5.26+, bridge_call_tool arguments fallback, and ACP warn-toast formatting fix).",
+  "version": "1.23.2-local.3",
+  "description": "Local fork of @estebanforge/pi-antigravity-bridge 1.23.2 (+ native ACP /agy compact, ACP auto-compaction with collision guard, antigravity:compact EventBus hook, eager direct tool _meta for agy 1.5.26+, bridge_call_tool arguments fallback, ACP warn-toast formatting fix, and non-turn/compaction bridge tool fail-fast guard).",
   "keywords": [
     "pi-package",
     "pi-extension",

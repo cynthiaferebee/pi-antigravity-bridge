@@ -1132,11 +1132,21 @@ export const POLL_WAIT_MS = 110_000;
 export const POLL_HANDOFF_AFTER = 3;
 
 export async function answerPoll(
-	roundTrips: Pick<ToolRoundTrips, "poll" | "markDelivered" | "waitForSettle" | "noteStillRunningPoll">,
+	roundTrips: Pick<ToolRoundTrips, "poll" | "markDelivered" | "waitForSettle" | "noteStillRunningPoll"> & {
+		unavailableReason?: () => string | null;
+	},
 	callId: string,
 	signal: AbortSignal,
 	log?: (event: string, data?: unknown) => void,
 ): Promise<BridgeCallResultShape> {
+	const unavailable = roundTrips.unavailableReason?.();
+	if (unavailable) {
+		log?.("poll-rejected-unavailable", { callId, reason: unavailable });
+		return {
+			content: [{ type: "text", text: `Error: ${unavailable}` }],
+			isError: true,
+		};
+	}
 	if (roundTrips.poll(callId)?.state === "running") {
 		await roundTrips.waitForSettle(callId, POLL_WAIT_MS, signal);
 	}
@@ -1251,6 +1261,13 @@ export class ToolRoundTrips {
 	 *  only after at least one shadow tool is registered, so an approval
 	 *  toolUse can never dispatch to the REAL builtin and execute locally. */
 	#approvalPark?: ApprovalParkApi;
+	/** Handle ids currently owned by an active streamSimple turn consumer
+	 *  (runTurnDriver). Non-turn driver runs (e.g. compactAcpSession) are never
+	 *  attached here, so bridge calls fail fast instead of parking on a handle
+	 *  nobody is draining. */
+	#consumedTurns = new Set<string>();
+	/** Active suspension tokens (e.g. while ACP compaction is in flight). */
+	#suspensions = new Map<symbol, string>();
 
 	/** Accepts a driver or a getter: with two engines wired, the ACTIVE driver
 	 *  is resolved at call time from config (plan §9.5). */
@@ -1337,6 +1354,57 @@ export class ToolRoundTrips {
 		this.#escalations.stampConversation(conversationId);
 	}
 
+	/** Mark a driver turn handle as actively consumed by streamSimple so
+	 *  onToolCall/onApproval/answerPoll know pi's agent loop is draining its
+	 *  bridge_call activities. Idempotent; clears automatically when the turn
+	 *  outcome settles (surviving parks/continuations in between). */
+	attachTurn(handle: Pick<TurnHandle, "id" | "outcome">): void {
+		if (this.#consumedTurns.has(handle.id)) return;
+		this.#consumedTurns.add(handle.id);
+		void handle.outcome.then(
+			() => this.#consumedTurns.delete(handle.id),
+			() => this.#consumedTurns.delete(handle.id),
+		);
+	}
+
+	/** Suspend pi-bridge tool execution (e.g. during out-of-band ACP compaction)
+	 *  until the returned idempotent release callback runs. */
+	suspend(reason: string): () => void {
+		const token = Symbol("bridge-suspend");
+		this.#suspensions.set(token, reason);
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			this.#suspensions.delete(token);
+		};
+	}
+
+	/** First active suspension reason, if the bridge is currently suspended. */
+	get suspendedReason(): string | undefined {
+		for (const reason of this.#suspensions.values()) return reason;
+		return undefined;
+	}
+
+	/** Non-null when pi-bridge tools cannot be served right now: either
+	 *  explicitly suspended or no streamSimple turn consumer is attached to the
+	 *  driver's active handle. Used to fail fast instead of parking/polling
+	 *  into a deadlocked loop. */
+	unavailableReason(): string | null {
+		const suspended = this.suspendedReason;
+		if (suspended) {
+			return `pi-bridge tools are unavailable (${suspended}). Do not call pi-bridge tools or ${POLL_TOOL_NAME}; stop and finish immediately without calling tools or polling.`;
+		}
+		const handle = this.#getDriver().activeHandle;
+		if (!handle) {
+			return `pi-bridge tools are unavailable (no active antigravity turn). Do not call pi-bridge tools or ${POLL_TOOL_NAME}; stop and finish immediately without calling tools or polling.`;
+		}
+		if (!this.#consumedTurns.has(handle.id)) {
+			return `pi-bridge tools are unavailable during non-turn execution (no active pi turn consumer is draining tool calls). Do not call pi-bridge tools or ${POLL_TOOL_NAME}; stop and finish immediately without calling tools or polling.`;
+		}
+		return null;
+	}
+
 	/** Wire the approval park (mcp-server handle.approvals). The extension
 	 *  assigns this AFTER the shadow tools are registered; see onApproval. */
 	set approvalPark(api: ApprovalParkApi | undefined) {
@@ -1359,8 +1427,9 @@ export class ToolRoundTrips {
 		if (!this.#approvalPark) return deny("shadow tools are not registered");
 		const native = payload?.toolCall?.name;
 		if (typeof native !== "string" || native.length === 0) return deny("approval payload has no tool name");
-		const handle = this.#getDriver().activeHandle;
-		if (!handle) return deny("no active antigravity turn");
+		const unavailable = this.unavailableReason();
+		if (unavailable) return deny(unavailable);
+		const handle = this.#getDriver().activeHandle!;
 		const args = (payload.toolCall.args && typeof payload.toolCall.args === "object"
 			? payload.toolCall.args
 			: {}) as Record<string, unknown>;
@@ -1464,14 +1533,12 @@ export class ToolRoundTrips {
 		args: Record<string, unknown>,
 		signal: AbortSignal,
 	): Promise<BridgeCallResultShape | BridgeEscalation> => {
-		const handle = this.#getDriver().activeHandle;
-		if (!handle) {
-			return Promise.reject(
-				new Error(
-					"no active antigravity turn; the pi tool bridge only works while an antigravity model is streaming",
-				),
-			);
+		const unavailable = this.unavailableReason();
+		if (unavailable) {
+			this.#log("round-trip-rejected-unavailable", { callId, name, reason: unavailable }, "warn");
+			return Promise.reject(new Error(unavailable));
 		}
+		const handle = this.#getDriver().activeHandle!;
 		return new Promise<BridgeCallResultShape | BridgeEscalation>((resolve, reject) => {
 			const timer = setTimeout(() => {
 				this.#fail(callId, `pi tool round-trip timed out after ${BRIDGE_TIMEOUT_MS / 1000}s`);
@@ -2868,6 +2935,7 @@ async function runTurnDriver(
 	};
 
 	const drainTurn = async (h: TurnHandle): Promise<"parked" | undefined> => {
+		deps.roundTrips.attachTurn(h);
 		for (;;) {
 			const activity = await h.next();
 			if (!activity) break;

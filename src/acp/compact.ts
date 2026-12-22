@@ -12,7 +12,7 @@ import path from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { AgyMode, Engine } from "../config.js";
 import type { TurnDriver } from "../driver-types.js";
-import { sessionKey } from "../provider.js";
+import { sessionKey, type ToolRoundTrips } from "../provider.js";
 import type { SessionStore } from "../sessions.js";
 
 /** Matches pi-coding-agent's DEFAULT_COMPACTION_SETTINGS.reserveTokens. */
@@ -194,6 +194,7 @@ export interface AcpCompactParams {
 	knownContextTokens?: number;
 	isBusy?: boolean;
 	signal?: AbortSignal;
+	roundTrips?: Pick<ToolRoundTrips, "suspend">;
 	onStart?: () => void;
 }
 
@@ -220,10 +221,19 @@ export type AcpCompactResult =
 			message: string;
 	  };
 
-/** Build the ACP prompt text for native server-side compaction. */
+/** Suffix appended when an explicit focus string is supplied to `/compact`.
+ *  Antigravity ACP executes server-side CHECKPOINT compaction and then runs a
+ *  post-compact model turn whenever text follows `/compact` (bare `/compact`
+ *  skips that extra turn). Telling the post-compact turn not to invoke tools
+ *  prevents redundant file reads during compaction. */
+export const ACP_COMPACT_FOCUS_GUARD =
+	"[Compaction focus only: do not call tools or read files; acknowledge briefly.]";
+
+/** Build the ACP prompt text for native server-side compaction.
+ *  Omit `focus` for bare `/compact` (runs CHECKPOINT only with no extra model turn). */
 export function buildAcpCompactPrompt(focus?: string): string {
 	const trimmed = focus?.trim();
-	return trimmed ? `/compact ${trimmed}` : "/compact";
+	return trimmed ? `/compact ${trimmed} ${ACP_COMPACT_FOCUS_GUARD}` : "/compact";
 }
 
 /** Compact human-readable token count (e.g. 93925 → "93.9K", 950 → "950"). */
@@ -286,46 +296,55 @@ export async function compactAcpSession(params: AcpCompactParams): Promise<AcpCo
 
 	const occupancyReadings: number[] = [];
 	params.onStart?.();
-	let handle;
+	// Suspend pi-bridge tool execution for the entire compaction turn:
+	// compactAcpSession runs outside streamSimple so pi's agent loop is not
+	// draining ToolRoundTrips. Failing fast prevents 20s park + 110s poll stalls.
+	const releaseBridge = params.roundTrips?.suspend("compaction is in progress");
+	let outcome;
 	try {
-		handle = await params.driver.run({
-			cwd: params.cwd,
-			model: params.model,
-			effort: params.effort,
-			mode: params.mode,
-			skipPermissions: params.skipPermissions,
-			timeoutMin: params.timeoutMin,
-			inactivityMin: params.inactivityMin,
-			conversationId: existing.conversationId,
-			prompt: buildAcpCompactPrompt(params.focus),
-			signal: params.signal,
-		});
-	} catch (err) {
-		return {
-			ok: false,
-			reason: "driver-error",
-			message: `Antigravity compaction failed: ${err instanceof Error ? err.message : String(err)}`,
-		};
-	}
-
-	// Drain streamed activities to capture `usage_update` occupancy frames
-	// (emitted by AcpDriver as `{ type: "usage", usage: { total_tokens: used } }`
-	// without input_tokens/output_tokens).
-	for (;;) {
-		const activity = await handle.next();
-		if (activity === null) break;
-		if (
-			activity.type === "usage" &&
-			typeof activity.usage.total_tokens === "number" &&
-			activity.usage.total_tokens > 0 &&
-			activity.usage.input_tokens === undefined &&
-			activity.usage.output_tokens === undefined
-		) {
-			occupancyReadings.push(activity.usage.total_tokens);
+		let handle;
+		try {
+			handle = await params.driver.run({
+				cwd: params.cwd,
+				model: params.model,
+				effort: params.effort,
+				mode: params.mode,
+				skipPermissions: params.skipPermissions,
+				timeoutMin: params.timeoutMin,
+				inactivityMin: params.inactivityMin,
+				conversationId: existing.conversationId,
+				prompt: buildAcpCompactPrompt(params.focus),
+				signal: params.signal,
+			});
+		} catch (err) {
+			return {
+				ok: false,
+				reason: "driver-error",
+				message: `Antigravity compaction failed: ${err instanceof Error ? err.message : String(err)}`,
+			};
 		}
-	}
 
-	const outcome = await handle.outcome;
+		// Drain streamed activities to capture `usage_update` occupancy frames
+		// (emitted by AcpDriver as `{ type: "usage", usage: { total_tokens: used } }`
+		// without input_tokens/output_tokens).
+		for (;;) {
+			const activity = await handle.next();
+			if (activity === null) break;
+			if (
+				activity.type === "usage" &&
+				typeof activity.usage.total_tokens === "number" &&
+				activity.usage.total_tokens > 0 &&
+				activity.usage.input_tokens === undefined &&
+				activity.usage.output_tokens === undefined
+			) {
+				occupancyReadings.push(activity.usage.total_tokens);
+			}
+		}
+
+		outcome = await handle.outcome;
+	} finally {
+		releaseBridge?.();
+	}
 	if (outcome.aborted) {
 		return {
 			ok: false,
